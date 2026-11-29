@@ -70,25 +70,53 @@
     return "";
   }
 
-  // ---------- 提交：复用原生 POST（保持路由、字段名、multipart） ----------
+  // ---------- 提交：以 SSR 原生表单为字段基线，再叠加 Vue 状态 ----------
+  // SSR 骨架是字段契约的唯一事实源。Vue 只覆盖自己接管的少量字段，
+  // 上传、多表、SQLite、ECO 等参数即使在 Vue 界面不可见也必须原样提交。
+  function addHidden(form, name, value) {
+    var input = document.createElement("input");
+    input.type = "hidden";
+    input.name = name;
+    input.value = value === undefined || value === null ? "" : String(value);
+    form.appendChild(input);
+  }
+  function seedFromSsr(form, action) {
+    // /run 与 /rules/save 是原生表单里的 formaction，字段基线来自所在 form。
+    var actionMap = {"/run": "/plan", "/rules/save": "/execute"};
+    var sourceAction = actionMap[action] || action;
+    var ssr = q('form[action="' + sourceAction + '"]');
+    if (!ssr) { return; }
+    Array.prototype.slice.call(ssr.elements).forEach(function (el) {
+      if (!el.name || el.disabled) { return; }
+      var type = (el.type || "").toLowerCase();
+      if (type === "button" || type === "submit" || type === "reset") { return; }
+      if ((type === "checkbox" || type === "radio") && !el.checked) { return; }
+      if (type === "file") {
+        // 保留文件字段名；文件本身无法从隐藏表单复制，上传入口仍在 SSR 层。
+        var fileInput = document.createElement("input");
+        fileInput.type = "file";
+        fileInput.name = el.name;
+        form.appendChild(fileInput);
+        return;
+      }
+      addHidden(form, el.name, el.value || "");
+    });
+  }
   function submitWith(action, fields) {
     var form = document.createElement("form");
     form.method = "post";
     form.action = action;
     form.style.display = "none";
+    seedFromSsr(form, action);
     Object.keys(fields || {}).forEach(function (key) {
       var v = fields[key];
-      // 与原生 form 一致：空字段也要提交（如 rule_json 为空时后端需给出校验错误）
+      qa('[name="' + key + '"]', form).forEach(function (el) {
+        if (el.type !== "file") { form.removeChild(el); }
+      });
       if (v === undefined || v === null) { return; }
       var values = Array.isArray(v) ? v : [v];
       if (!values.length) { values = [""]; }
-      values.forEach(function (item) {
-        var input = document.createElement("input");
-        input.type = "hidden";
-        input.name = key;
-        input.value = item;
-        form.appendChild(input);
-      });
+      values.forEach(function (item) { addHidden(form, key, item); });
     });
     document.body.appendChild(form);
     form.submit();
@@ -269,7 +297,8 @@
       var ecoEl = q('[name="eco"]', form);
       var state = reactive({
         doc_path: val("doc_path", form), local_doc: val("local_doc", form),
-        schema_text: val("schema_text", form), mode: val("mode", form) || "sync",
+        schema_text: val("schema_text", form),
+        mode: (checked("mode", form)[0] || "sync"),
         eco: !!(ecoEl && ecoEl.checked),
         eco_window: val("eco_window", form) || "400",
         eco_max_snippets: val("eco_max_snippets", form) || "20",
@@ -349,8 +378,32 @@
 
   var pageMap = {
     workbench: Workbench, result: Result, extract: Extract,
-    jobs: Generic, job: Generic, report: Generic,
+    // report.html 是自包含报告文档，不经 webapp.render 注入 data-dc-page，
+    // 永远不会命中这里的映射（占位条目只会掩盖真实的挂载问题）。
+    jobs: Generic, job: Generic,
   };
+
+  // ---------- 无障碍语义镜像 ----------
+  // Vue 接管后 CSS 会隐藏 SSR 的 topbar/#main，skip-link 目标、导航当前项
+  // 与状态区域会随之从可访问性树消失。这里把三者保留在 Vue 层：原 skip-link
+  // 不在被隐藏的容器内，改指向 Vue 根即可；导航与状态用只读副本承载语义。
+  function mirrorA11y(root) {
+    root.setAttribute("tabindex", "-1");
+    var skip = q(".skip-link");
+    if (skip) { skip.setAttribute("href", "#dc-vue-root"); }
+    var carrier = document.createElement("div");
+    carrier.className = "dc-v-a11y";
+    var nav = q("nav.nav");
+    if (nav) {
+      var navClone = nav.cloneNode(true);
+      // 副本不应让键盘焦点落在视觉不可见的链接上；读屏仍可经 landmark 读取。
+      qa("a", navClone).forEach(function (a) { a.setAttribute("tabindex", "-1"); });
+      carrier.appendChild(navClone);
+    }
+    var status = q('.topbar-right [role="status"]');
+    if (status) { carrier.appendChild(status.cloneNode(true)); }
+    if (carrier.childNodes.length) { document.body.appendChild(carrier); }
+  }
 
   // ---------- 挂载（组件/指令全量本地注册，避免template解析差异） ----------
   function mount() {
@@ -373,6 +426,7 @@
       Object.keys(comps).forEach(function (k) { app.component(k, comps[k]); });
       app.mount(root);
       document.body.classList.add("dc-vue-ready");
+      mirrorA11y(root);
     } catch (err) {
       if (root.parentNode) { root.parentNode.removeChild(root); }
       if (window.console) {

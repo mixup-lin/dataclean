@@ -5,7 +5,6 @@
 """
 from __future__ import annotations
 
-import html
 import json
 from pathlib import Path
 
@@ -16,6 +15,7 @@ import rules
 import webapp
 from llm_provider import LLMError, parse_json_response
 from ops.prompt_kit import primary_family
+from tests.harness_common import extract_rule_json, provider_context
 from tests.provider_fixture import FixtureProvider
 
 INTENT = "去重，然后提取出面积小于50或大于1000的数据，最后分析成交价的趋势"
@@ -58,27 +58,15 @@ def _bad_llm_rule(path: str) -> dict:
     }
 
 
-_RULE_AREA = __import__("re").compile(
-    r'<textarea class="code" name="rule_json" rows="16"[^>]*>(.*?)</textarea>',
-    __import__("re").S,
-)
-
-
 def _post_plan(path: str, state) -> dict:
-    original = rules.get_provider
-    rules.get_provider = lambda: FixtureProvider(rule=_bad_llm_rule(path))
-    try:
+    with provider_context(FixtureProvider(rule=_bad_llm_rule(path))):
         reply = webapp.handle_request("POST", "/plan", {}, {
             "intent": [INTENT], "source_path": [path], "source_format": ["csv"],
             "columns": [",".join(COLUMNS)], "formats": ["csv"], "report": ["1"],
             "generation_path": ["legacy"],
         }, state)
-    finally:
-        rules.get_provider = original
     assert reply.status == 200, reply.body[:800]
-    match = _RULE_AREA.search(reply.body)
-    assert match
-    return json.loads(html.unescape(match.group(1)))
+    return extract_rule_json(reply.body)
 
 
 def test_composite_intent_routes_to_composite_family():

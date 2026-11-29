@@ -543,7 +543,8 @@ def _render_kpi(block: BlockSpec, ctx: DisplayContext) -> str:
     for item in ctx.kpis[: block.config.get("limit", 6)]:
         unit = str(item.get("unit") or "")
         value = item.get("value")
-        text = value if isinstance(value, str) else fmt_num(value)
+        # 字符串值同样不可信：与 unit 一致统一转义后再拼 HTML。
+        text = esc(str(value)) if isinstance(value, str) else esc(fmt_num(value))
         if unit and text not in ("—", ""):
             text = f'{text}<span class="unit">{esc(unit)}</span>'
         cards.append(

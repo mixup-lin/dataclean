@@ -292,7 +292,9 @@ def test_group_count_intent_offline_flow(tmp_path):
 def test_drop_fill_safety_and_filter_column_protection(tmp_path):
     from rule_executor import execute_rule
 
-    rule = _group_rule(extra_options={"fill_missing": "drop"})
+    rule = _group_rule(extra_options={
+        "fill_missing": "drop", "allow_cleaning_fallback": True,
+    })
     summary = execute_rule(rule, base_output=str(tmp_path))
     assert summary["rows"] > 0
     assert summary["safety_warnings"]

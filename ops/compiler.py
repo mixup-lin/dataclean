@@ -47,30 +47,31 @@ def _rate_spec(rule: Dict[str, Any], columns: List[str]):
 # 列名别名回退（date_part 短标签「年」→「结束时间_年」）
 # ------------------------------------------------------------
 def _rewrite_alias(obj: Any, alias: Dict[str, str]) -> None:
-    """原地改写**条件类列引用**的短标签别名。
+    """原地改写**条件/指标列**的短标签别名，不动分析维度。
 
-    重要：别名只用于把「年」这类筛选口语还原成 date_part 派生的真实列名。
-    它**不得**改写 ``aggregate.by`` / ``pivot.index`` / ``group_by`` 等分析维度键，
-    否则会把分组维度静默替换成时间列（历史上曾把「按小区统计」变成趋势分析）。
+    别名只用于把「年」这类筛选口语还原成 date_part 派生的真实列名。
+    递归范围限定在已知条件容器（condition / conditions / rules / checks）
+    与算子顶层的 ``column``；``by`` / ``index`` / ``group_by`` / ``columns``
+    （如 pivot.columns）等分析维度一律保持原值，避免把分组维度静默换成时间列。
     """
-    # 仅 column 允许别名回退；by/index/group_by/within/left/right 一律保持原值
-    col_keys = ("column",)
+    if not alias:
+        return
     if isinstance(obj, dict):
-        for k, v in list(obj.items()):
-            if k in col_keys and isinstance(v, str) and v in alias:
-                obj[k] = alias[v]
-            elif k in ("columns",) and isinstance(v, list):
-                obj[k] = [alias.get(x, x) if isinstance(x, str) else x for x in v]
-            elif k in ("conditions", "rules", "condition") and isinstance(v, list):
-                for item in v:
-                    _rewrite_alias(item, alias)
-            elif k in ("conditions", "condition") and isinstance(v, dict):
-                _rewrite_alias(v, alias)
-            else:
-                _rewrite_alias(v, alias)
+        for key in ("condition", "conditions", "rules", "checks"):
+            child = obj.get(key)
+            if isinstance(child, dict):
+                _rewrite_alias(child, alias)
+            elif isinstance(child, list):
+                for item in child:
+                    if isinstance(item, dict):
+                        _rewrite_alias(item, alias)
+        col = obj.get("column")
+        if isinstance(col, str) and col in alias:
+            obj["column"] = alias[col]
     elif isinstance(obj, list):
         for item in obj:
-            _rewrite_alias(item, alias)
+            if isinstance(item, dict):
+                _rewrite_alias(item, alias)
 
 
 def reconcile_rule_columns(

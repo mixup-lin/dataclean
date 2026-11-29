@@ -194,18 +194,37 @@ def test_declared_summary_does_not_override_rate():
 
 
 def test_skipped_step_is_surfaced_as_warning(tmp_path, monkeypatch):
+    """可恢复错误（缺列）降级为 skipped 并显式告警。"""
+    from ops.errors import RecoverableStepError
+
     source = _sample_csv(tmp_path)
     rule = make_rule(source_path=source,
                      steps=[{"op": "head", "n": 3}],
                      options={"outlier_method": "none"})
-    def flaky(df, step, frames=None, ctx=None):
-        raise RuntimeError("模拟算子失败")
 
-    monkeypatch.setattr(re, "apply_step", flaky)
+    def missing_column(df, step, frames=None, ctx=None):
+        raise RecoverableStepError(["列不存在：模拟缺失列"])
+
+    monkeypatch.setattr(re, "apply_step", missing_column)
     res = re.execute_rule(rule, base_output=str(tmp_path / "out3"))
     assert res["step_logs"][0]["status"] == "skipped"
     assert any("未执行" in w and "结果可能不完整" in w
                for w in res["safety_warnings"])
+
+
+def test_non_recoverable_step_error_hard_fails(tmp_path, monkeypatch):
+    """D5：算子执行异常（非缺列/空输入）必须硬失败，不产出误导性成功产物。"""
+    source = _sample_csv(tmp_path)
+    rule = make_rule(source_path=source,
+                     steps=[{"op": "head", "n": 3}],
+                     options={"outlier_method": "none"})
+
+    def broken(df, step, frames=None, ctx=None):
+        raise RuntimeError("模拟算子执行失败")
+
+    monkeypatch.setattr(re, "apply_step", broken)
+    with pytest.raises(RuntimeError, match="模拟算子执行失败"):
+        re.execute_rule(rule, base_output=str(tmp_path / "out4"))
 
 
 def test_llm_prompt_describes_rate_contract():

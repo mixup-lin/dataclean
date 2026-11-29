@@ -309,8 +309,9 @@ pytest -q
 # 仅核心与配置回归（无需 Key / 网络 / 可选依赖）
 pytest -q tests/test_offline_flow.py tests/test_llm_config.py
 
-# 生成质量与前端链路门禁
-pytest -q tests/test_generation_gate.py tests/test_generate_execute_chain.py
+# 生成质量门禁（纯后端链）与前端契约门禁（/plan → /execute → /result）
+pytest -q tests/test_generation_gate.py tests/test_generate_execute_chain.py \
+           tests/test_frontend_contract_gate.py tests/test_frontend_flow_matrix.py
 
 # 前端可访问性与 Naive UI 层契约
 pytest -q tests/test_ui_accessibility.py tests/test_naive_ui_layer.py
@@ -319,28 +320,30 @@ pytest -q tests/test_ui_accessibility.py tests/test_naive_ui_layer.py
 cd webui && npm run verify
 ```
 
-默认 `pytest` 不调用在线模型（带 `real_llm` 标记的用例默认跳过）。需显式开启时：
+默认 `pytest` 不调用在线模型。开关按用例区分：提示词质量真评（`tests/test_prompt_engineering.py`）需 `RUN_REAL_LLM_TESTS=1`，Schema 真实链路真评（`tests/test_real_llm_schema.py`）需 `RUN_REAL_LLM_SCHEMA_TESTS=1` 且配置 `LLM_API_KEY`；两者都默认跳过（偶发 429 限流，重试即可）。脚本化 Provider 的 `verify_*.py` 与 jsdom 门禁始终离线，由 CI 单独执行，不作为模型正确率基线。需显式开启时：
 
 ```bash
-pytest -q -m real_llm                    # 运行真实模型用例（需 Key，偶发 429 限流，重试即可）
+RUN_REAL_LLM_TESTS=1 pytest -q          # 运行真实模型用例（需 Key）
 
 python measure_prompt_accuracy.py        # 提示词正确率 → output/prompt_quality_report.json
 python evaluate_schema_accuracy.py       # Schema 主路径正确率 → output/schema_accuracy_report.md
 python verify_sqlite_matrix.py           # SQLite 全场景 /plan → /execute → /result → output/sqlite_matrix_report.md
 ```
 
-**最近基线**：离线 **872 passed / 29 skipped**；SQLite 全场景 **26/26**（数据源形态、Schema 分析、多表关联、13 个既有场景迁移、空表与异常 SQL）；Vue 层 jsdom 验证 4/4 页挂载、6/6 提交契约；提示词场景 33/33、Schema 主路径 25/25 正确（模型 `glm-4-flash-250414`）。
+**基线**：通过数随场景增补变化，请以最近一次验证报告为准，不在文档中硬编码：离线 pytest 以当次运行输出为准；SQLite / 组合场景 / 行业矩阵分别见 `output/sqlite_matrix_report.md`、`output/scenario_matrix_report.md`、`output/industry_scenario_report.md`（均为脚本化响应，非真实 LLM）；Vue 层 jsdom 结果见 `cd webui && npm run verify` 输出；**真实 LLM 基线**只引用 `output/prompt_quality_report.json` 与 `output/schema_accuracy_report.md`（需显式开启对应评测）。最近一次实测（仅供参考，随时段波动）：离线 pytest 910 passed / 38 skipped（真实模型用例改为显式开关后默认跳过）、SQLite 26/26、组合场景 9/9、行业矩阵 39/39、Vue jsdom 4/4 挂载与 14/14 提交契约；真实 LLM 提示词 33/33、Schema 主路径 25/25（`glm-4-flash-250414`）、Schema 链路测试 11/11（`RUN_REAL_LLM_SCHEMA_TESTS=1`）。
+
+> 提示词质量真评在 `normalize` 后统一走一次幂等规整（`sanitize_rule`），其中包含比值型均价的成对 `notna` 补偿，与 Schema 主路径的确定性补偿口径一致；因此报告里的 `ops` / `issues` 反映的是规整后的规则，不代表模型原始输出一字未改。
 
 ---
 
 ## 安全与设计边界
 
 - **不可信输入**：LLM 输出仅作文本解析，绝不直接执行；规则采用受限白名单 DSL，防注入、可校验、可审计。
-- **路径安全**：`source` 与下载路由校验本地普通文件，拒绝 URL、空字节与目录穿越；上传文件名清洗并限制在 `uploads/` 内。
-- **SQLite 只读**：表名按标识符转义，读取连接统一开启 `PRAGMA query_only = ON`；自定义 SQL 只能读，不能写入或删除数据库。
-- **数据保护**：过滤基于清洗前的原始列值，避免填充把「未成交」误判为已成交；缺失密集时自动回退，防止删空数据。
+- **路径安全**：`source` 与下载路由校验本地普通文件，拒绝 URL、UNC、空字节、符号链接越界与目录穿越；真实 Web 服务只允许 `data/`、`uploads/`、`samples/` 与默认 `lots.csv`，项目根下的 `.env`、`rules/`、`output/` 不再可读；所有带请求头的 POST 必须携带与 Host 同源的 `Origin`/`Referer`。
+- **SQLite 只读**：表名按标识符转义，读取连接用 `mode=ro` URI 打开；自定义 SQL 只允许单条 `SELECT`/`WITH`，拒绝 `PRAGMA`/`ATTACH` 与写语句，不能写入或删除数据库。
+- **数据保护**：过滤基于清洗前的原始列值，避免填充把「未成交」误判为已成交；清洗策略不再静默改写，确需回退须显式设置 `allow_cleaning_fallback: true`，并在结果摘要标注 `cleaning_overridden`。
 - **可观测性**：日志只记录模型、耗时、响应长度与失败原因，绝不输出 API Key、文档全文或完整响应；CSV 用 `utf-8-sig` 便于 Excel 直接打开，数值不使用科学计数法。
-- **产品定位**：本地单机工具，不提供鉴权、多用户与网络暴露能力；Web 仅绑定 `127.0.0.1`。联网暴露与多用户场景属于后续规划。
+- **产品定位**：本地单机工具，不提供鉴权、多用户与网络暴露能力；`--host` 与 `run_server()` 强制只接受 `127.0.0.1` / `localhost` / `::1`，非本地绑定直接拒绝。联网暴露与多用户场景属于后续规划。
 
 ---
 

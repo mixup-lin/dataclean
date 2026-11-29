@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import rules
 from llm_provider import describe_provider, get_provider, load_dotenv
+from ops.errors import SCHEMA_REJECT_CODES
 
 load_dotenv()
 
@@ -34,6 +35,18 @@ class Case:
     columns: Sequence[str] = field(default_factory=lambda: BASE_COLUMNS)
     aliases: Dict[str, str] = field(default_factory=dict)
     expected_reject: bool = False
+    # 多源/join 用例：附加源列必须同时参与生成与评测，否则关联后的列会被
+    # 评测侧误判为 unknown_column。
+    source_columns: Dict[str, Sequence[str]] = field(default_factory=dict)
+    sources: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
+
+def _case_columns(case: Case) -> List[str]:
+    """生成与评测共用的完整列集合（主表列 + 全部附加源列）。"""
+    return list(dict.fromkeys(
+        list(case.columns)
+        + [str(c) for group in case.source_columns.values() for c in group]
+    ))
 
 
 def _ops(rule: Dict[str, Any]) -> List[str]:
@@ -71,14 +84,45 @@ def _has_condition(rule: Dict[str, Any], column: str, operator: str,
     return False
 
 
+def _expected_numerator(step: Dict[str, Any]) -> Optional[str]:
+    """独立推导 rate 的分子方向（评测器自用，不复用被测模块）。"""
+    alias = str(step.get("alias") or "").strip()
+    target = str(step.get("target_label") or "").strip()
+    if not target and alias:
+        target = alias
+        for suffix in ("率", "比例", "占比"):
+            if target.endswith(suffix):
+                target = target[: -len(suffix)]
+                break
+    true_label = str(step.get("true_label") or "").strip()
+    false_label = str(step.get("false_label") or "").strip()
+    if not target:
+        return None
+    # 与被测模块对齐：精确相等优先；'成交' 是 '未成交' 的子串，不能仅凭
+    # 短标签命中就判 miss。疑似组合写法时按 condition 的空值语义判断。
+    if true_label and target == true_label:
+        return "hit"
+    if false_label and target == false_label:
+        return "miss"
+    if false_label and true_label and false_label in true_label:
+        condition = step.get("condition") or {}
+        return "hit" if str(condition.get("operator") or "").lower() == "isna" else "miss"
+    if false_label and false_label in target:
+        return "miss"
+    if true_label and true_label in target:
+        return "hit"
+    return None
+
+
 def check_expectation(rule: Dict[str, Any], expect: Dict[str, Any]) -> List[str]:
     """返回期望不符合项；空列表表示语义断言全部通过。"""
     errors: List[str] = []
     names = _ops(rule)
     task_type = str(rule.get("task_type") or "")
     wanted_task = expect.get("task_type")
-    if wanted_task and task_type != wanted_task:
-        errors.append(f"task_type={task_type!r} != {wanted_task!r}")
+    allowed_tasks = expect.get("task_type_any") or ([wanted_task] if wanted_task else [])
+    if allowed_tasks and task_type not in allowed_tasks:
+        errors.append(f"task_type={task_type!r} 不在 {allowed_tasks!r}")
 
     required = set(expect.get("required_ops") or [])
     missing = sorted(required - set(names))
@@ -127,6 +171,24 @@ def check_expectation(rule: Dict[str, Any], expect: Dict[str, Any]) -> List[str]
         if not any(all(str(step.get(k, "")) == str(v) for k, v in want.items())
                    for step in candidates):
             errors.append(f"rate 字段不符 {want}；实际 {candidates}")
+
+    # 独立方向断言：从规则自身的 label 字段推导分子，不读取需求文本。
+    for want in expect.get("rate_direction") or []:
+        alias = str(want.get("alias") or "")
+        matched = [s for s in _steps(rule, "rate")
+                   if str(s.get("alias") or "") == alias]
+        if not matched:
+            errors.append(f"rate_direction 找不到 {alias!r}")
+            continue
+        step = matched[0]
+        expected = _expected_numerator(step)
+        actual = str(step.get("numerator") or "hit")
+        if expected is None:
+            errors.append(f"rate_direction 无法从 label 推导 {alias!r}：{step}")
+        elif actual != expected:
+            errors.append(
+                f"rate_direction {alias!r} 分子应为 {expected}，实际 {actual}"
+            )
 
     for want in expect.get("aggregate") or []:
         candidates = _steps(rule, "aggregate")
@@ -197,11 +259,13 @@ CASES: List[Case] = [
     Case("rate-hit", "比率", "统计成交率：成交价不为空算成交，为空算未成交", {
         "task_type": "proportion", "required_ops": ["rate"],
         "rate": [{"alias": "成交率", "numerator": "hit"}],
+        "rate_direction": [{"alias": "成交率"}],
     }),
     Case("rate-miss", "比率", "统计未成交率：成交价为空算未成交，不为空算成交", {
         "task_type": "proportion", "required_ops": ["rate"],
-        # 方向由评测器按 condition 与 true_label/false_label 独立检查。
+        # 方向由评测器按 label 结构独立推导并断言，不读取中文需求文本。
         "rate": [{"alias": "未成交率"}],
+        "rate_direction": [{"alias": "未成交率"}],
     }),
     Case("rate-blank", "比率", "统计成交价为空率", {
         "task_type": "proportion", "required_ops": ["rate"],
@@ -276,7 +340,8 @@ CASES: List[Case] = [
         "select": [["市", "区县"]],
     }),
     Case("sort", "排序", "按成交价从高到低排序", {
-        "task_type": "detail", "required_ops": ["sort"],
+        # 纯排序既是「排序后的明细」也是「排名」，两种标签都合法。
+        "task_type_any": ["detail", "ranking"], "required_ops": ["sort"],
         "sort": [{"by": "成交价(元)", "ascending": False}],
     }),
     Case("alias", "格式波动", "统计 area 大于1000的数据", {
@@ -322,14 +387,17 @@ def evaluate_case(provider: Any, case: Case) -> Dict[str, Any]:
     try:
         rule, meta = rules.generate_rules_from_schema(
             case.intent, {"path": "<evaluation>", "format": "csv"},
-            list(case.columns), provider=provider, column_aliases=case.aliases or None,
+            list(case.columns), provider=provider,
+            sources=case.sources or None,
+            source_columns=case.source_columns or None,
+            column_aliases=case.aliases or None,
         )
     except Exception as exc:  # noqa: BLE001 - 评测器需要记录所有失败形态
         message = f"{type(exc).__name__}: {exc}"
         # 只依据结构化错误码判定「被正确拒绝」，不再扫描中文错误文本。
         error_codes = [str(c) for c in (getattr(exc, "codes", None) or [])]
         rejected = case.expected_reject and bool(
-            set(error_codes) & {"unknown_column", "unresolved_columns"}
+            set(error_codes) & SCHEMA_REJECT_CODES
         )
         record.update({
             "parse_ok": False, "rule_valid": False, "semantic_ok": False,
@@ -341,7 +409,7 @@ def evaluate_case(provider: Any, case: Case) -> Dict[str, Any]:
         return record
 
     issues = list(meta.get("semantic_issues") or [])
-    validation = rules.validate_rule(rule, list(case.columns))
+    validation = rules.validate_rule(rule, _case_columns(case))
     expectation_errors = [] if case.expected_reject else check_expectation(rule, case.expect)
     if case.expected_reject:
         expectation_errors = ["异常输入未被拒绝"]

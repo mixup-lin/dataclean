@@ -17,6 +17,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
 
+from ops.errors import UNKNOWN_COLUMN
 from ops.prompt_kit import _normalize_intent, primary_family
 
 # 只有这些键里的内容是列引用；value/conditions 里的业务值不算
@@ -193,6 +194,111 @@ def _year_requested(intent: str) -> bool:
     ))
 
 
+def _schema_rate_direction_issue(op: Dict[str, Any]) -> Optional[Issue]:
+    """从 Schema 的结构字段推导目标率方向，不读取自然语言需求文本。
+
+    ``true_label`` 即满足 condition 的类别，``false_label`` 是另一类。
+    目标标签优先取 ``target_label``；缺省时由 ``alias`` 去掉「率/比例/占比」
+    后与两个标签做字符串归属判断。
+    """
+    true_label = str(op.get("true_label") or "").strip()
+    false_label = str(op.get("false_label") or "").strip()
+    alias = str(op.get("alias") or "").strip()
+    target = str(op.get("target_label") or "").strip()
+    if not target and alias:
+        base = alias
+        for suffix in ("率", "比例", "占比"):
+            if base.endswith(suffix):
+                base = base[: -len(suffix)]
+                break
+        target = base.strip()
+    if not target:
+        return None
+
+    # 精确相等最可靠；'未成交' 与 '成交' 互为子串时优先完整否定标签。
+    if true_label and target == true_label:
+        expected = "hit"
+    elif false_label and target == false_label:
+        expected = "miss"
+    elif false_label and true_label and false_label in true_label:
+        # target 是两个标签的组合写法（如「成交价为空」含「成交」），
+        # 此时短标签的子串命中不构成证据，改用 condition 的空值语义判断。
+        condition = op.get("condition") or {}
+        isna = str(condition.get("operator") or "").lower() == "isna"
+        expected = "hit" if isna else "miss"
+    elif false_label and false_label in target:
+        expected = "miss"
+    elif true_label and true_label in target:
+        expected = "hit"
+    else:
+        return None
+
+    actual = str(op.get("numerator") or "hit").strip()
+    if actual != expected:
+        return Issue(
+            "wrong_rate_direction",
+            f"目标率 {alias!r} 应取 {expected}，但 numerator={actual!r}",
+        )
+    return None
+
+
+# Schema 算子种类 → 规则层算子；用于「Schema 字段 ↔ 规则步骤」的语义对应断言。
+# 与旧的自证式检查不同，这里不重新编译同一份 Schema 再比对同一编译器产物，
+# 因此 Schema 填错（多写/漏写算子）也能被检出。
+_SCHEMA_KIND_OPS = {
+    "dedupe": "dedupe", "join": "join", "filter": "filter", "fill": "fill",
+    "outlier": "outlier", "formula": "expr", "date_filter": "date_filter",
+    "date_part": "date_part", "dropna": "dropna", "aggregate": "aggregate",
+    "count": "count_rows", "pivot": "pivot", "rate": "rate",
+    "sort": "sort", "select": "select",
+}
+
+
+def _schema_steps_semantics_issue(
+    schema: Dict[str, Any], steps: Sequence[Dict[str, Any]]
+) -> Optional[Issue]:
+    """独立语义断言：规则步骤的算子集合必须与 Schema 声明的算子种类对应。
+
+    检查两个方向：规则中多出的分析/结果算子（如 Schema 只有 filter 却多出
+    aggregate）没有被声明；Schema 声明的算子在规则中缺失。编译层为表达口径
+    自动追加的步骤（date_part→dropna、ratio→filter/expr、count/trend→sort）
+    通过 ``allowed`` 放行，避免把合法编译产物误判为不匹配。
+    """
+    operations = schema.get("operations") or []
+    kinds = {
+        str(op.get("kind")) for op in operations
+        if isinstance(op, dict) and str(op.get("kind")) in _SCHEMA_KIND_OPS
+    }
+    expected = {_SCHEMA_KIND_OPS[k] for k in kinds}
+    allowed = set(expected)
+    if "date_part" in kinds:
+        allowed.add("dropna")
+    if "aggregate" in kinds:
+        allowed.update({"filter", "expr"})
+    if "count" in kinds:
+        allowed.add("sort")
+    task_type = str(schema.get("task_type") or "")
+    if task_type == "trend" or any(
+        isinstance(op, dict) and op.get("kind") == "date_part" for op in operations
+    ):
+        allowed.add("sort")
+
+    actual = {str(s.get("op")) for s in steps if isinstance(s, dict)}
+    unexpected = sorted(actual - allowed)
+    if unexpected:
+        return Issue(
+            "schema_steps_mismatch",
+            f"规则出现 Schema 未声明的算子 {unexpected}；Schema 声明 {sorted(expected)}",
+        )
+    missing = sorted(expected - actual)
+    if missing:
+        return Issue(
+            "schema_steps_mismatch",
+            f"Schema 声明的算子 {missing} 未出现在规则步骤中",
+        )
+    return None
+
+
 def _evaluate_schema_rule(rule: Dict[str, Any], columns: Sequence[str]) -> List[Issue]:
     """结构化语义复评：只读 Schema 字段与规则结构，不解析任何中文文本。
 
@@ -209,10 +315,9 @@ def _evaluate_schema_rule(rule: Dict[str, Any], columns: Sequence[str]) -> List[
         return [Issue("schema_invalid", "规则内嵌意图 Schema 复检失败")]
     compiled = compile_schema(result)
     steps = _steps(rule)
-    if rule.get("steps") != compiled.steps:
-        issues.append(Issue(
-            "schema_steps_mismatch", "规则步骤与 Schema 确定性编译结果不一致"
-        ))
+    mismatch = _schema_steps_semantics_issue(schema, steps)
+    if mismatch is not None:
+        issues.append(mismatch)
     if str(rule.get("task_type") or "") != compiled.task_type:
         issues.append(Issue(
             "schema_task_type_mismatch",
@@ -223,7 +328,7 @@ def _evaluate_schema_rule(rule: Dict[str, Any], columns: Sequence[str]) -> List[
     produced = _produced_names(steps, columns)
     for column in sorted(_column_refs(steps, produced)):
         if column != "*" and column not in known:
-            issues.append(Issue("unknown_column", f"列 {column!r} 不在真实列清单中"))
+            issues.append(Issue(UNKNOWN_COLUMN, f"列 {column!r} 不在真实列清单中"))
 
     eq_values: Dict[str, Set[str]] = {}
     null_ops: Dict[str, Set[str]] = {}
@@ -289,6 +394,14 @@ def _evaluate_schema_rule(rule: Dict[str, Any], columns: Sequence[str]) -> List[
                 "avg_ratio_null_pair_missing",
                 f"比值指标 {numerator}/{denominator} 缺少成对 notna 过滤",
             ))
+
+    # 比率方向：只读 Schema 的结构字段，杜绝「未成交率」被编译成成交率。
+    operations = (result.payload or {}).get("operations") or []
+    for op in operations:
+        if isinstance(op, dict) and op.get("kind") == "rate":
+            direction_issue = _schema_rate_direction_issue(op)
+            if direction_issue is not None:
+                issues.append(direction_issue)
     return issues
 
 
@@ -324,7 +437,7 @@ def _evaluate_legacy_rule(rule: Any, intent: str, columns: Sequence[str],
     produced = _produced_names(steps, columns)
     for column in sorted(_column_refs(steps, produced)):
         if column not in known and column != "*":
-            issues.append(Issue("unknown_column", f"列 {column!r} 不在真实列清单中"))
+            issues.append(Issue(UNKNOWN_COLUMN, f"列 {column!r} 不在真实列清单中"))
 
     for filter_step in filter_steps:
         conditions = filter_step.get("conditions")

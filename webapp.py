@@ -27,11 +27,11 @@ import re
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, quote, urlencode
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 from llm_provider import describe_provider, get_provider
-from jobs import get_manager as get_job_manager
+from jobs import TooManyActiveJobs, get_manager as get_job_manager
 from charts_svg import render_chart
 from exporters import (
     list_runs,
@@ -41,7 +41,7 @@ from exporters import (
     export_extraction,
     read_page,
 )
-from etl_pipeline import _esc, _fmt_num, _svg_gauge
+from formatting import _esc, _fmt_num, _svg_gauge
 from sources import save_upload
 
 LOGGER = logging.getLogger("etl")
@@ -57,6 +57,15 @@ ROOT = Path(__file__).resolve().parent
 PAGES = ROOT / "pages"
 STATIC = ROOT / "static"
 SAMPLES = ROOT / "samples"
+
+# 真实 Web 服务的数据白名单：只开放数据目录、样例目录与默认样例数据文件，
+# 不开放项目根（否则 .env / rules/ / output/ 可被任意 POST /run 读取）。
+WEB_ALLOWED_ROOTS: Tuple[Path, ...] = (
+    ROOT / "data",
+    ROOT / "uploads",
+    SAMPLES,
+    ROOT / "lots.csv",
+)
 
 # HTTP 层请求体上限：应用层 save_upload 有 200MB / 文档 30MB 的限制，但那一步
 # 在整包读入内存之后才执行。这里在传输层先拦截超大请求，避免内存耗尽（DoS）。
@@ -793,7 +802,7 @@ def _workbench(
 
             hinted = probe_columns({
                 "path": source_path.strip(), "format": source_format or "csv",
-            })
+            }, allowed_root=WEB_ALLOWED_ROOTS)
         except Exception:  # noqa: BLE001 - 探测失败不影响页面渲染
             hinted = []
     saved_options, library_html = _rules_library_html(saved_rule_id)
@@ -1542,8 +1551,20 @@ def _job_view(
 # 路由（Flask 与 http.server 共用）
 # ============================================================
 class AppState:
-    def __init__(self, base_output: str) -> None:
+    def __init__(
+        self,
+        base_output: str,
+        allowed_root: Optional[Union[Path, Sequence[Path]]] = None,
+    ) -> None:
         self.base_output = base_output
+        # 真实 HTTP 服务传入 WEB_ALLOWED_ROOTS（数据目录白名单）；直接调用
+        # handle_request 的本地测试 / 库调用保持 None，不改变既有契约。
+        if allowed_root is None:
+            self.allowed_root: Optional[List[Path]] = None
+        elif isinstance(allowed_root, (str, Path)):
+            self.allowed_root = [Path(allowed_root).resolve()]
+        else:
+            self.allowed_root = [Path(p).resolve() for p in allowed_root]
 
 
 def _form_value(form: Dict[str, List[str]], key: str, default: str = "") -> str:
@@ -1555,13 +1576,52 @@ def _form_list(form: Dict[str, List[str]], key: str) -> List[str]:
     return form.get(key) or []
 
 
+def _csrf_violation(method: str, headers: Optional[Dict[str, str]]) -> bool:
+    """浏览器 POST 必须携带与 Host 同源的 Origin/Referer。
+
+    内部库调用（测试直接调用 ``handle_request``）没有 headers，视为非浏览器
+    客户端并跳过；真实 HTTP 适配器始终传入 headers，此时缺失 Origin/Referer
+    或 Host 一律拒绝，避免"缺 header 即放行"绕过同源校验。
+    """
+    if method.upper() != "POST" or headers is None:
+        return False
+    lower = {str(k).lower(): str(v) for k, v in headers.items()}
+    host = lower.get("host", "").strip()
+    origin = lower.get("origin") or lower.get("referer")
+    if not host or not origin:
+        return True
+    parsed = urlparse(origin)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return True
+    return parsed.netloc.lower() != host.lower()
+
+
+def _allowed_doc_path(
+    value: str, allowed_root: Optional[Union[Path, Sequence[Path]]]
+) -> str:
+    """文档路径必须落在允许目录（真实服务为 WEB_ALLOWED_ROOTS）内。"""
+    from ops.guards import validate_source_path
+
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    candidate = Path(text).expanduser()
+    if not candidate.is_absolute():
+        candidate = ROOT / candidate
+    root = allowed_root or WEB_ALLOWED_ROOTS
+    return str(validate_source_path({"path": str(candidate)}, allowed_root=root))
+
+
 def handle_request(
     method: str, path: str,
     query: Dict[str, List[str]], form: Dict[str, List[str]],
     state: AppState,
     files: Optional[Dict[str, List[Tuple[str, bytes]]]] = None,
+    headers: Optional[Dict[str, str]] = None,
 ) -> Reply:
     """统一请求分派，返回 Reply。files 为 {字段名: [(文件名, 字节)]}。"""
+    if _csrf_violation(method, headers):
+        return Reply(status=403, body="跨站请求被拒绝：Origin 与 Host 不同源")
     # 静态样式
     if path == "/static/style.css":
         css = (STATIC / "style.css").read_text(encoding="utf-8")
@@ -1673,7 +1733,13 @@ def handle_request(
         from rule_store import get_rule
 
         rid = _form_value(query, "id")
-        item = get_rule(rid)
+        # 非法 rule_id 会由规则库抛出校验异常；两条服务路径都不能让
+        # 请求线程裸奔（Flask 500 / 标准库线程中断）。
+        try:
+            item = get_rule(rid)
+        except Exception as exc:  # noqa: BLE001 - 统一转为友好错误页
+            LOGGER.warning("规则载入失败: %s", type(exc).__name__)
+            return _workbench(query, state.base_output, errors=[f"规则载入失败：{exc}"])
         if item is None:
             return _workbench(query, state.base_output, errors=[f"规则不存在：{rid}"])
         return _workbench(
@@ -1703,7 +1769,12 @@ def handle_request(
         from rule_store import get_rule
 
         rid = _form_value(form, "rule_id")
-        item = get_rule(rid)
+        # 与 /rules/load 相同：非法 ID 不能在请求线程里裸抛。
+        try:
+            item = get_rule(rid)
+        except Exception as exc:  # noqa: BLE001 - 统一转为友好错误页
+            LOGGER.warning("规则读取失败: %s", type(exc).__name__)
+            return _workbench(query, state.base_output, errors=[f"规则执行失败：{exc}"])
         if item is None:
             return _workbench(query, state.base_output, errors=[f"规则不存在：{rid}"])
         try:
@@ -1716,10 +1787,11 @@ def handle_request(
             cols: List[str] = []
             for src in src_map.values():
                 if isinstance(src, dict):
-                    cols += probe_columns(src)
+                    cols += probe_columns(src, allowed_root=state.allowed_root)
             assert_valid_rule(item.rule, list(dict.fromkeys(cols)))
             summary = execute_rule(
                 item.rule, base_output=state.base_output,
+                allowed_root=state.allowed_root,
                 provider_info={"provider": "rule-store", "mode": "offline",
                                "degraded": False, "reason": f"规则库：{item.name}"},
             )
@@ -1767,13 +1839,13 @@ def handle_request(
             # 仍沿用「探测失败只跳过列校验」的宽松策略。
             for alias, src in sources.items():
                 if str(src.get("format") or "").lower() == "sqlite":
-                    probe_columns(src, strict=True)
+                    probe_columns(src, strict=True, allowed_root=state.allowed_root)
             cols = [c.strip() for c in columns.split(",") if c.strip()]
             if not cols:
-                cols = probe_columns(source)
+                cols = probe_columns(source, allowed_root=state.allowed_root)
             multi = len(sources) > 1
             source_columns = {
-                alias: probe_columns(src)
+                alias: probe_columns(src, allowed_root=state.allowed_root)
                 for alias, src in sources.items()
             } if multi else None
             if saved_rule_id:
@@ -1797,7 +1869,7 @@ def handle_request(
                 for src in src_map.values():
                     if isinstance(src, dict) and src.get("path"):
                         try:
-                            probed += probe_columns(src)
+                            probed += probe_columns(src, allowed_root=state.allowed_root)
                         except Exception:  # noqa: BLE001 - 源不可用时不阻塞
                             continue
                 cols = list(dict.fromkeys(probed)) or cols
@@ -1865,7 +1937,8 @@ def handle_request(
             from rule_executor import execute_rule
 
             summary = execute_rule(
-                rule, base_output=state.base_output, provider_info=meta
+                rule, base_output=state.base_output,
+                allowed_root=state.allowed_root, provider_info=meta
             )
             return Reply(
                 status=302, body="",
@@ -1895,10 +1968,11 @@ def handle_request(
             all_cols: List[str] = []
             for src in source_map.values():
                 if isinstance(src, dict):
-                    all_cols += probe_columns(src)
+                    all_cols += probe_columns(src, allowed_root=state.allowed_root)
             assert_valid_rule(rule, list(dict.fromkeys(all_cols)))
             summary = execute_rule(
                 rule, base_output=state.base_output,
+                allowed_root=state.allowed_root,
                 provider_info={"provider": "manual", "mode": "offline", "degraded": False},
             )
             return Reply(
@@ -1974,13 +2048,15 @@ def handle_request(
                 upload_errors.append(f"{filename}：{exc}")
         local = _form_value(form, "local_doc").strip()
         if local:
-            candidate = Path(local) if Path(local).is_absolute() else ROOT / local
-            if candidate.is_file():
-                paths.append(str(candidate.resolve()))
-            else:
-                upload_errors.append(f"所选本地文件不存在：{local}")
+            try:
+                paths.append(_allowed_doc_path(local, state.allowed_root))
+            except Exception as exc:  # noqa: BLE001 - 路径错误逐条提示
+                upload_errors.append(f"所选本地文件不可用：{exc}")
         if doc_path:
-            paths.append(doc_path)
+            try:
+                paths.append(_allowed_doc_path(doc_path, state.allowed_root))
+            except Exception as exc:  # noqa: BLE001 - 路径错误逐条提示
+                upload_errors.append(f"文档路径不可用：{exc}")
         paths = list(dict.fromkeys(paths))  # 去重保序，避免同一文件重复计费
         if not paths:
             return _extract_page(
@@ -2030,11 +2106,17 @@ def handle_request(
             label = (
                 f"文档抽取 · {len(paths)} 份（{'节能' if eco else '全文'} / 异步）"
             )
-            job_id = JOBS.submit(
-                "extract", label, _do_extract, total=len(paths),
-                meta={"mode": "异步", "documents": len(paths),
-                      "eco": eco, "workers": cfg["max_workers"]},
-            )
+            try:
+                job_id = JOBS.submit(
+                    "extract", label, _do_extract, total=len(paths),
+                    meta={"mode": "异步", "documents": len(paths),
+                          "eco": eco, "workers": cfg["max_workers"]},
+                )
+            except TooManyActiveJobs as exc:
+                return _extract_page(
+                    query, state.base_output, doc_path=doc_path,
+                    errors=[str(exc)], **common,
+                )
             LOGGER.info("文档抽取已转为异步任务 %s（%d 份）", job_id, len(paths))
             return Reply(status=302, body="",
                          headers={"Location": f"/job/{job_id}"})
@@ -2153,7 +2235,10 @@ def _make_flask(state: AppState):
         except Exception:  # noqa: BLE001 - 非 multipart 请求
             files = {}
         return _reply_to_flask(
-            handle_request(request.method, full, query, form, state, files)
+            handle_request(
+                request.method, full, query, form, state, files,
+                headers=dict(request.headers),
+            )
         )
 
     return app
@@ -2174,7 +2259,14 @@ class _StdHandler(BaseHTTPRequestHandler):
         form: Dict[str, List[str]] = {}
         files: Dict[str, List[Tuple[str, bytes]]] = {}
         if method == "POST":
-            length = int(self.headers.get("Content-Length", "0") or "0")
+            # 畸形 Content-Length 不能让 handler 线程抛 ValueError 断开连接；
+            # 无法解析时按 0 处理（等价于空 body）。
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+            except (TypeError, ValueError):
+                LOGGER.warning("非法 Content-Length=%r，按 0 处理",
+                               self.headers.get("Content-Length"))
+                length = 0
             if length < 0 or length > MAX_BODY_BYTES:
                 LOGGER.warning("拒绝超大请求：Content-Length=%d", length)
                 self.send_response(413)
@@ -2190,7 +2282,10 @@ class _StdHandler(BaseHTTPRequestHandler):
                 form = parse_qs(
                     raw.decode("utf-8", errors="replace"), keep_blank_values=True
                 )
-        reply = handle_request(method, path, query, form, self.state, files)
+        reply = handle_request(
+            method, path, query, form, self.state, files,
+            headers=dict(self.headers),
+        )
         body = reply.body
         payload = body.encode("utf-8") if isinstance(body, str) else (body or b"")
         self.send_response(reply.status)
@@ -2211,9 +2306,18 @@ class _StdHandler(BaseHTTPRequestHandler):
 
 def run_server(host: str = "127.0.0.1", port: int = 8765,
                base_output: str = "./output") -> int:
-    """启动本地服务并返回退出码。Flask 缺失时自动降级标准库实现。"""
+    """启动本地服务并返回退出码。Flask 缺失时自动降级标准库实现。
+
+    仅允许绑定本地回环地址：工作台无鉴权且可调用真实 LLM，绑定到局域网
+    地址会让任意主机读取本地数据并盗用额度。
+    """
+    if str(host).strip().lower() not in {"127.0.0.1", "localhost", "::1"}:
+        raise ValueError(
+            f"出于安全考虑，Web 工作台仅允许绑定本地地址（收到 {host!r}）；"
+            "禁止 0.0.0.0 等非本地绑定"
+        )
     _ensure_samples()
-    state = AppState(base_output)
+    state = AppState(base_output, allowed_root=WEB_ALLOWED_ROOTS)
     mode = "Flask" if Flask is not None else "http.server(标准库降级)"
     LOGGER.info("Web 工作台启动: http://%s:%d (%s) 产物目录=%s",
                 host, port, mode, base_output)

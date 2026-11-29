@@ -22,8 +22,9 @@ import re
 import uuid
 from dataclasses import dataclass, asdict
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -66,11 +67,44 @@ def new_run_dir(base: str = "./output") -> Path:
 
 
 def fixed_number(value: float) -> str:
-    """定点小数字符串（禁用科学计数法），去除尾随零。"""
+    """定点小数字符串（禁用科学计数法），去除尾随零；极小非零值保精度。"""
+    value = float(value)
     if value == 0:
         return "0"
     s = f"{value:.15f}"
+    # .15f 会把 1e-16 这类非零小值写成 0；用 repr 的完整精度展开成定点小数
+    if s.lstrip("-").strip("0.") == "" and "." in s:
+        return format(Decimal(repr(value)), "f")
     return s.rstrip("0").rstrip(".") if "." in s else s
+
+
+def _json_safe(value: Any) -> Any:
+    """递归清洗：把 NaN / ±Inf 归一为 None，保证 JSON 合法。
+
+    ``json.dumps(default=str)`` 只处理顶层无法序列化的对象，嵌套 dict/list
+    里的 NaN 会被写成非法的 ``NaN`` 字面量；这里在序列化前统一归一。
+    """
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        f = float(value)
+        return None if (math.isnan(f) or math.isinf(f)) else f
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return [_json_safe(v) for v in value.tolist()]
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    return value
 
 
 def _json_scalar(value: Any) -> str:
@@ -87,7 +121,7 @@ def _json_scalar(value: Any) -> str:
             return "null"
         return fixed_number(f)
     if isinstance(value, (np.ndarray, list, tuple, dict)):
-        return json.dumps(value, ensure_ascii=False, default=str)
+        return json.dumps(_json_safe(value), ensure_ascii=False, default=str)
     if pd.isna(value):
         return "null"
     return json.dumps(str(value), ensure_ascii=False)
@@ -137,6 +171,8 @@ def export_dataframe(
     让一次执行即可拿到「主结果 + 附表 + 关联统计」的完整工作簿。
     """
     out: List[Artifact] = []
+    requested = [f for f in dict.fromkeys(formats) if f in ("csv", "xlsx", "json")]
+    last_error: Optional[Exception] = None
     for fmt in dict.fromkeys(formats):
         if fmt not in ("csv", "xlsx", "json"):
             LOGGER.warning("忽略不支持的导出格式: %s", fmt)
@@ -172,7 +208,11 @@ def export_dataframe(
             )
             LOGGER.info("导出 %s: %s (%d 字节)", fmt, path.name, path.stat().st_size)
         except Exception as exc:  # noqa: BLE001 - 单格式失败不影响其它格式
+            last_error = exc
             LOGGER.warning("导出 %s 失败: %s", fmt, type(exc).__name__)
+    if requested and not out:
+        # 全部格式都失败时不再静默返回空产物，否则执行摘要会误标"成功"。
+        raise RuntimeError(f"全部导出格式失败：{requested}") from last_error
     return out
 
 
@@ -202,7 +242,7 @@ def export_tables(
 def export_rule(rule: Dict[str, Any], run_dir: Path) -> Artifact:
     path = run_dir / "rule.json"
     path.write_text(
-        json.dumps(rule, ensure_ascii=False, indent=2), encoding="utf-8"
+        json.dumps(_json_safe(rule), ensure_ascii=False, indent=2), encoding="utf-8"
     )
     return Artifact(path.name, str(path), "rule", path.stat().st_size, "规则 JSON")
 
@@ -253,7 +293,7 @@ def export_extraction(
     out: List[Artifact] = []
     json_path = run_dir / "extraction.json"
     json_path.write_text(
-        json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+        json.dumps(_json_safe(result), ensure_ascii=False, indent=2), encoding="utf-8"
     )
     out.append(
         Artifact(
@@ -334,7 +374,7 @@ def export_extraction_batch(
         ],
     }
     json_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8"
+        json.dumps(_json_safe(payload), ensure_ascii=False, indent=2, default=str), encoding="utf-8"
     )
     out.append(Artifact(json_path.name, str(json_path), "extraction",
                         json_path.stat().st_size, "批量抽取全量 JSON"))
@@ -376,14 +416,14 @@ def extraction_to_frame(result: Dict[str, Any], wide: bool = True) -> Optional[p
 
 def _flatten_value(value: Any) -> str:
     if isinstance(value, (dict, list)):
-        return json.dumps(value, ensure_ascii=False, default=str)
+        return json.dumps(_json_safe(value), ensure_ascii=False, default=str)
     return str(value)
 
 
 def write_summary(summary: Dict[str, Any], run_dir: Path) -> Artifact:
     path = run_dir / "execution_summary.json"
     path.write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2, default=str),
+        json.dumps(_json_safe(summary), ensure_ascii=False, indent=2, default=str),
         encoding="utf-8",
     )
     return Artifact(
@@ -456,15 +496,38 @@ def resolve_artifact(
         allowed = False
     if not allowed or "/" in name or "\\" in name or ".." in name:
         return None
-    path = Path(base) / run_id / name
-    return path if path.is_file() else None
+    base_dir = Path(base).resolve()
+    candidate = (base_dir / run_id / name).resolve()
+    # 软链接也必须落在 base/run_id 内，否则 output 目录中的链接可越界读取。
+    if base_dir not in candidate.parents or candidate.parent.name != run_id:
+        return None
+    return candidate if candidate.is_file() else None
+
+
+# 分页元信息缓存：键含文件指纹（路径 + 修改时间 + 大小），文件变动自动失效
+_PAGE_TOTAL_CACHE: Dict[Tuple[str, int, int], int] = {}
+_PAGE_CACHE_LIMIT = 64
+
+
+def _csv_total_rows(csv_path: str) -> int:
+    """返回 CSV 数据行数（不含表头）；同一文件多页只读一次。"""
+    stat = Path(csv_path).stat()
+    key = (str(csv_path), stat.st_mtime_ns, stat.st_size)
+    if key in _PAGE_TOTAL_CACHE:
+        return _PAGE_TOTAL_CACHE[key]
+    with open(csv_path, encoding="utf-8-sig") as fh:
+        total = max(0, sum(1 for _ in fh) - 1)
+    if len(_PAGE_TOTAL_CACHE) >= _PAGE_CACHE_LIMIT:
+        _PAGE_TOTAL_CACHE.clear()
+    _PAGE_TOTAL_CACHE[key] = total
+    return total
 
 
 def read_page(
     csv_path: str, page: int = 1, page_size: int = 20
 ) -> Dict[str, Any]:
     """按页读取结果 CSV，避免把 2 万行全量塞进内存 / DOM。"""
-    from etl_pipeline import _fmt_num
+    from formatting import _fmt_num
 
     page = max(1, int(page))
     page_size = max(1, min(int(page_size), 100))
@@ -474,8 +537,7 @@ def read_page(
             csv_path, encoding="utf-8-sig", skiprows=range(1, skip + 1),
             nrows=page_size, dtype=str, keep_default_na=False,
         )
-        with open(csv_path, encoding="utf-8-sig") as fh:
-            total = max(0, sum(1 for _ in fh) - 1)
+        total = _csv_total_rows(csv_path)
     except (OSError, pd.errors.ParserError, ValueError) as exc:
         LOGGER.warning("结果分页读取失败: %s", type(exc).__name__)
         return {"columns": [], "rows": [], "total": 0, "page": page}

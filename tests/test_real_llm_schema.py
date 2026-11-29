@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -23,10 +22,18 @@ from ops.intent_schema import (
     parse_intent_schema,
     validate_schema,
 )
+from tests.harness_common import extract_rule_json
 
 load_dotenv()
+# 显式开关：本地 pytest -q 绝不静默调用真实模型并产生费用 / 429。
+# 只有 RUN_REAL_LLM_SCHEMA_TESTS=1 且配置了 LLM_API_KEY 才运行在线用例；
+# 脚本化 Provider 的回灌测试与纯确定性校验测试始终离线运行。
 _HAS_KEY = bool(__import__("os").environ.get("LLM_API_KEY", "").strip())
-pytestmark = pytest.mark.skipif(not _HAS_KEY, reason="未配置 LLM_API_KEY，跳过真实调用测试")
+_real_llm = pytest.mark.skipif(
+    not (__import__("os").environ.get("RUN_REAL_LLM_SCHEMA_TESTS", "") == "1"
+         and _HAS_KEY),
+    reason="需 RUN_REAL_LLM_SCHEMA_TESTS=1 且配置 LLM_API_KEY",
+)
 
 COLS = ["标的号", "面积(㎡)", "成交价(元)", "结束时间"]
 
@@ -65,6 +72,7 @@ def _source(path: Path) -> Dict[str, Any]:
     ("提取面积大于1000的数据，其他字段空值保持为空",
      "detail", {"filter"}),
 ])
+@_real_llm
 def test_real_llm_typical_intents_compile_cleanly(
     tmp_path: Path, intent: str, task_type: str, required_ops: set
 ) -> None:
@@ -78,6 +86,7 @@ def test_real_llm_typical_intents_compile_cleanly(
     assert not rules.validate_rule(rule, COLS), rules.validate_rule(rule, COLS)
 
 
+@_real_llm
 def test_real_llm_cross_year_monthly_ratio_uses_sum_over_sum(tmp_path: Path) -> None:
     intent = ("去重，然后提取出面积小于50或大于1000的数据，"
               "最后分析2026年按月的平均成交单价的趋势，成交单价 = （成交价/面积）")
@@ -96,6 +105,7 @@ def test_real_llm_cross_year_monthly_ratio_uses_sum_over_sum(tmp_path: Path) -> 
 # ---------------------------------------------------------------------------
 # 边界输入：别名映射、歧义描述、极短描述
 # ---------------------------------------------------------------------------
+@_real_llm
 def test_real_llm_boundary_alias_mapping(tmp_path: Path) -> None:
     """描述用中文别名，列名为英文；只按显式别名映射解析，不猜测。"""
     cols = ["id", "area", "price", "closed_at"]
@@ -112,6 +122,7 @@ def test_real_llm_boundary_alias_mapping(tmp_path: Path) -> None:
     assert meta["semantic_issues"] == [], meta["semantic_issues"]
 
 
+@_real_llm
 def test_real_llm_boundary_unknown_column_is_rejected(tmp_path: Path) -> None:
     """描述引用不存在的列时，Schema 校验必须拦截并回灌，而不是臆造列。"""
     path = _write_csv(tmp_path / "in.csv")
@@ -195,6 +206,7 @@ def test_schema_validation_is_deterministic_not_text_regex() -> None:
 # ---------------------------------------------------------------------------
 # 前端全链路：/plan（默认 Schema 主路径）→ /execute → /result
 # ---------------------------------------------------------------------------
+@_real_llm
 def test_real_llm_plan_execute_result_chain(tmp_path: Path) -> None:
     path = _write_csv(tmp_path / "in.csv")
     state = webapp.AppState(str(tmp_path / "out"))
@@ -205,13 +217,7 @@ def test_real_llm_plan_execute_result_chain(tmp_path: Path) -> None:
         "columns": [",".join(COLS)], "formats": ["csv"], "report": ["1"],
     }, state)
     assert plan.status == 200, plan.body[:800]
-    match = re.search(
-        r'<textarea class="code" name="rule_json" rows="16"[^>]*>(.*?)</textarea>',
-        plan.body, re.S,
-    )
-    assert match, plan.body[:800]
-    import html as _html
-    rule = json.loads(_html.unescape(match.group(1)))
+    rule = extract_rule_json(plan.body)
     assert [s.get("op") for s in rule["steps"]][:3] == ["dedupe", "filter", "expr"]
     assert any(s.get("op") == "date_filter" and s.get("year") == 2026 for s in rule["steps"])
     assert "schema-panel" in plan.body, plan.body[:1200]

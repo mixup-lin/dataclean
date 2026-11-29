@@ -18,13 +18,16 @@
 """
 from __future__ import annotations
 
+import ast
 import json
 import re
 import time
+from datetime import datetime
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from ops.constants import (
+    AGG_WHITELIST,
     DATE_PART_LABELS,
     DEDUPE_KEEP,
     FILTER_OPERATORS,
@@ -32,17 +35,30 @@ from ops.constants import (
     LOGIC_OPERATORS,
     OUTLIER_ACTIONS,
     OUTLIER_METHODS,
+    PIVOT_AGG_WHITELIST,
+    TASK_TYPES as _CONST_TASK_TYPES,
+)
+from ops.errors import (
+    COMPILE_STEPS_INVALID,
+    INVALID_DATE_FILTER,
+    INVALID_FORMULA,
+    TRUNCATED_JSON_REPAIRED,
+    UNKNOWN_COLUMN,
+    UNRESOLVED_COLUMNS,
 )
 from ops.intent import RateIntent, resolve_column
+from ops.registry import SCHEMA_KIND_TO_OP, all_ops
 
 SCHEMA_VERSION = "1.0"
-TASK_TYPES = ("detail", "summary", "proportion", "trend", "count_group", "pivot")
-AGG_FUNCS = ("mean", "sum", "count", "min", "max", "median", "std", "first", "last")
+# 单一事实源：任务类型/聚合函数的值域来自 ops.constants（规则层与 Schema 层共用）。
+# count_group 是 Schema 解析期的输入标签，编译后统一归一为 summary，不属于规则层枚举。
+TASK_TYPES = tuple(dict.fromkeys((*_CONST_TASK_TYPES, "count_group")))
+AGG_FUNCS = AGG_WHITELIST
 DATE_PARTS = tuple(DATE_PART_LABELS)
 
-# 算子种类 → (说明, 字段说明, 必填字段)。这份表同时驱动提示词与校验器，
-# 避免「提示词写一套、校验器查另一套」的漂移。
-OP_SPEC: Dict[str, Dict[str, Any]] = {
+# Schema kind → (说明, 字段说明, 必填字段)。名称集合从注册表派生（见下方
+# OP_SPEC），这里的元数据只负责提示词可读性与字段语义，不再重复声明算子名。
+_SCHEMA_META: Dict[str, Dict[str, Any]] = {
     "dedupe": {
         "desc": "按列去重，必须在筛选之前",
         "fields": {"keys": "列名数组；为空表示整行去重", "keep": "first|last|all"},
@@ -109,6 +125,14 @@ OP_SPEC: Dict[str, Dict[str, Any]] = {
                    "sort": "是否按计数降序排列"},
         "required": [],
     },
+    "pivot": {
+        "desc": "交叉表透视：仅当需求明确要「行×列交叉表/矩阵」时使用；"
+                "单纯按一列分组求均值/总和请用 aggregate，不要误用 pivot。"
+                "index/columns/values 必须是真实列（单个列名，不要写成数组）",
+        "fields": {"index": "行维度列名或列名数组", "columns": "列维度列名",
+                   "values": "数值列名", "aggfunc": "可选聚合函数，默认 sum"},
+        "required": ["index", "columns", "values"],
+    },
     "rate": {
         "desc": "二分类占比算子；判据列的空/非空即两类",
         "fields": {"column": "判据列", "condition": "{column, operator: isna|notna}",
@@ -130,13 +154,25 @@ OP_SPEC: Dict[str, Dict[str, Any]] = {
     },
 }
 
-_COLUMN_FIELDS = {
-    "dedupe": ("keys",), "join": ("left_on", "right_on"),
-    "filter": ("conditions",), "fill": ("columns",),
-    "outlier": ("column",), "formula": ("operands",), "date_filter": ("column",),
-    "date_part": ("column",), "dropna": ("columns",), "aggregate": ("by", "metrics"),
-    "count": ("by",), "rate": ("column", "by"), "sort": ("by",), "select": ("columns",),
-}
+def _build_schema_op_specs() -> Dict[str, Dict[str, Any]]:
+    """从 OpSpec 注册表派生 Schema 提示词表，断言 kind 与注册名一一对应。"""
+    registered = {spec.schema_kind: spec for spec in all_ops() if spec.schema_kind}
+    missing = sorted(set(SCHEMA_KIND_TO_OP) - set(registered))
+    if missing:
+        raise RuntimeError(f"Schema kind 未注册为执行算子：{missing}")
+    unknown = sorted(set(registered) - set(SCHEMA_KIND_TO_OP))
+    if unknown:
+        raise RuntimeError(f"注册算子声明了未知 Schema kind：{unknown}")
+    specs: Dict[str, Dict[str, Any]] = {}
+    for kind, meta in _SCHEMA_META.items():
+        spec = registered[kind]
+        entry = dict(meta)
+        entry["op"] = spec.name
+        specs[kind] = entry
+    return specs
+
+
+OP_SPEC: Dict[str, Dict[str, Any]] = _build_schema_op_specs()
 
 
 # ------------------------------------------------------------
@@ -183,9 +219,31 @@ def _plain(value: Any) -> str:
     return str(value or "").replace(" ", "").replace("　", "").strip()
 
 
+def _coerce_int(value: Any) -> Optional[int]:
+    """把 LLM 常见的数字字符串归一为整数；布尔值与非整数一律拒绝。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    text = str(value).strip()
+    if not re.fullmatch(r"[+-]?\d+", text):
+        return None
+    return int(text)
+
+
 def _resolve_impl(word: Any, columns: Sequence[str], aliases: Optional[Dict[str, str]],
                   known: Set[str], errors: List[str], tag: str, derived: Set[str],
                   code_out: Optional[List[str]] = None) -> str:
+    # LLM 偶尔把「单个列名」包成数组（如 columns: ["区县"]），这里归一为标量；
+    # 多元素数组保持原样，交由未知列校验处理，避免静默取第一个造成语义偏差。
+    if isinstance(word, (list, tuple)):
+        if len(word) == 1:
+            word = word[0]
+        else:
+            errors.append(f"{tag} 应为单个列名，实际是多元素数组 {word!r}")
+            return ""
     text = str(word or "").strip()
     if not text:
         errors.append(f"{tag} 不能为空")
@@ -197,7 +255,7 @@ def _resolve_impl(word: Any, columns: Sequence[str], aliases: Optional[Dict[str,
         return resolved
     errors.append(f"{tag} 引用了未知列 {text!r}；只能使用真实列或前置步骤派生列")
     if code_out is not None:
-        code_out.append("unknown_column")
+        code_out.append(UNKNOWN_COLUMN)
     return ""
 
 
@@ -225,6 +283,18 @@ def validate_schema(
         errors.append(f"version 必须是 {SCHEMA_VERSION!r}，实际是 {version!r}")
 
     task_type = str(payload.get("task_type", "")).strip()
+    # LLM 偶尔用算子名当任务类型（aggregate/count/sort），归一到合法语义标签，
+    # 避免把一次可恢复的措辞偏差变成整条链路失败。
+    _TASK_TYPE_ALIASES = {
+        "aggregate": "summary", "group": "summary", "group_by": "summary",
+        "count": "count_group", "mean": "summary", "sum": "summary",
+    }
+    if task_type in _TASK_TYPE_ALIASES:
+        notes.append(
+            f"task_type 原始值 {task_type!r} 是算子名/别名，已归一为 "
+            f"{_TASK_TYPE_ALIASES[task_type]!r}"
+        )
+        task_type = _TASK_TYPE_ALIASES[task_type]
     if task_type not in TASK_TYPES:
         errors.append(f"task_type 必须是 {list(TASK_TYPES)} 之一，实际是 {task_type!r}")
 
@@ -232,13 +302,11 @@ def validate_schema(
     if assumptions is not None and not isinstance(assumptions, list):
         errors.append("assumptions 必须是字符串数组")
         assumptions = []
+    # assumptions 只承载口径说明，不再用中文关键词扫描判分；
+    # 「引用了不存在的列」的唯一结构化拒绝信号是 unresolved_columns。
     for item in assumptions or []:
         if not isinstance(item, str):
             errors.append("assumptions 的每一项必须是字符串")
-        elif re.search(r"不存在|未找到|臆测|猜测", item):
-            # 模型自己承认在假设不存在的列，说明它没有按真实列清单填表；
-            # 这类假设不能被当作合法口径，否则会把「不存在的字段」悄悄换成真实列。
-            errors.append(f"assumptions 不允许用不存在的字段做假设：{item[:80]}")
 
     unresolved = payload.get("unresolved_columns", [])
     if unresolved is not None and not isinstance(unresolved, list):
@@ -247,7 +315,7 @@ def validate_schema(
     unresolved = [str(x).strip() for x in unresolved or [] if str(x).strip()]
     if unresolved:
         errors.append("需求包含无法映射到真实列的字段，已拒绝猜测：" + "、".join(unresolved[:5]))
-        codes.append("unresolved_columns")
+        codes.append(UNRESOLVED_COLUMNS)
 
     operations = payload.get("operations")
     if not isinstance(operations, list) or not operations:
@@ -369,8 +437,29 @@ def validate_schema(
             operands = _as_list(raw.get("operands"))
             if not expression or not operands:
                 errors.append(f"{tag}.expression 与 operands 均不能为空")
-            if "c0" not in expression and len(operands) >= 1:
+            # cN 的 N 必须在 operands 范围内；只查 "c0" in expression 会放过 c2/c0 + 2 操作数。
+            refs = [int(n) for n in re.findall(r"c(\d+)", expression)]
+            if operands and not refs:
                 errors.append(f"{tag}.expression 必须用 c0/c1 引用 operands")
+            if expression:
+                # 语法也必须合法：只做 AST 结构检查，不执行表达式内容。
+                try:
+                    tree = ast.parse(expression, mode="eval")
+                    for node in ast.walk(tree):
+                        if isinstance(node, ast.Name) and not re.fullmatch(r"c\d+", node.id):
+                            raise ValueError(f"未知变量 {node.id}")
+                        if isinstance(node, (ast.Call, ast.Attribute, ast.Subscript, ast.Compare)):
+                            raise ValueError("表达式只允许四则运算与括号")
+                except (SyntaxError, ValueError) as exc:
+                    errors.append(f"{tag}.expression 非法：{exc}")
+                    codes.append(INVALID_FORMULA)
+            for ref in refs:
+                if ref >= len(operands):
+                    errors.append(
+                        f"{tag}.expression 引用了 c{ref}，但 operands 只有 {len(operands)} 个"
+                    )
+                    codes.append(INVALID_FORMULA)
+                    break
             op["column"] = name
             op["expression"] = expression
             op["operands"] = [_resolve(x, columns, aliases, known, errors,
@@ -380,9 +469,50 @@ def validate_schema(
         elif kind == "date_filter":
             op["column"] = _resolve(raw.get("column"), columns, aliases, known, errors,
                                     f"{tag}.column", derived)
+            # 与 date_filter 算子注册表契约对齐：year 为 4 位整数（或整数数组），
+            # quarter 1~4、month 1~12、recent_days 正整数，start/end 为日期字符串。
+            # 校验期就拦住非法取值，避免编译后的 _validate_steps 才失败却无法回灌。
+            bad_date_value = False
             for key in ("year", "quarter", "month", "start", "end", "recent_days"):
-                if key in raw and raw[key] not in (None, ""):
-                    op[key] = raw[key]
+                if key not in raw or raw[key] in (None, ""):
+                    continue
+                value = raw[key]
+                if key in ("start", "end"):
+                    if not isinstance(value, str) or not value.strip():
+                        errors.append(f"{tag}.{key} 必须是日期字符串")
+                        bad_date_value = True
+                        continue
+                    text = value.strip()
+                    try:
+                        datetime.strptime(text[:10], "%Y-%m-%d")
+                    except ValueError:
+                        errors.append(f"{tag}.{key} 不是合法日期：{value}")
+                        bad_date_value = True
+                        continue
+                    op[key] = text
+                    continue
+                multi = isinstance(value, (list, tuple))
+                numbers = [_coerce_int(v) for v in value] if multi else [_coerce_int(value)]
+                if (not numbers or any(n is None for n in numbers)
+                        or any(n <= 0 for n in numbers)):
+                    errors.append(f"{tag}.{key} 必须是正整数" + ("数组" if multi else ""))
+                    bad_date_value = True
+                    continue
+                if key == "year" and any(not (1000 <= n <= 9999) for n in numbers):
+                    errors.append(f"{tag}.year 必须是 4 位年份整数")
+                    bad_date_value = True
+                    continue
+                if key == "quarter" and any(n > 4 for n in numbers):
+                    errors.append(f"{tag}.quarter 必须是 1~4 的整数")
+                    bad_date_value = True
+                    continue
+                if key == "month" and any(n > 12 for n in numbers):
+                    errors.append(f"{tag}.month 必须是 1~12 的整数")
+                    bad_date_value = True
+                    continue
+                op[key] = numbers if multi else numbers[0]
+            if bad_date_value:
+                codes.append(INVALID_DATE_FILTER)
             if not any(k in op for k in ("year", "quarter", "month", "start", "end", "recent_days")):
                 errors.append(f"{tag} 至少需要 year/quarter/month/start/end/recent_days 之一")
 
@@ -394,9 +524,24 @@ def validate_schema(
                 errors.append(f"{tag}.parts 非法，可选 {list(DATE_PARTS)}")
             op["parts"] = [str(p) for p in parts]
             bucket = str(raw.get("bucket") or "").strip()
+            # 执行层只在 >=2 个可组合分量时产出 bucket 列；单分量 + 复合桶会
+            # 让下游 aggregate.by 引用悬空列。这里做确定性归一：
+            # 单细粒度 + 含「年」的桶 → 补齐 year；其余单分量 → 丢弃 bucket。
+            if bucket and len(op["parts"]) < 2:
+                fine = [p for p in op["parts"]
+                        if p in ("quarter", "month", "week", "day")]
+                if fine and ("年" in bucket or "year" in bucket.lower()):
+                    op["parts"] = list(dict.fromkeys(["year", *op["parts"]]))
+                    notes.append(
+                        f"{tag}.bucket={bucket!r} 需要年份分量，parts 已补齐为 {op['parts']}"
+                    )
+                else:
+                    notes.append(
+                        f"{tag}.bucket={bucket!r} 只有一个分量不会产生派生列，已忽略该 bucket"
+                    )
+                    bucket = ""
             if bucket:
                 op["bucket"] = bucket
-                derived.add(bucket)
                 derived.add(f"{op['column']}_{bucket}")
             else:
                 for part in op["parts"]:
@@ -455,6 +600,23 @@ def validate_schema(
             if "sort" in raw:
                 op["sort"] = bool(raw["sort"])
 
+        elif kind == "pivot":
+            index = _as_list(raw.get("index"))
+            op["index"] = [_resolve(x, columns, aliases, known, errors,
+                                    f"{tag}.index", derived) for x in index]
+            if not op["index"]:
+                errors.append(f"{tag}.index 不能为空")
+            op["columns"] = _resolve(raw.get("columns"), columns, aliases, known, errors,
+                                     f"{tag}.columns", derived)
+            op["values"] = _resolve(raw.get("values"), columns, aliases, known, errors,
+                                    f"{tag}.values", derived)
+            if not op["columns"] or not op["values"]:
+                errors.append(f"{tag}.columns / values 不能为空")
+            aggfunc = str(raw.get("aggfunc") or "sum").strip()
+            if aggfunc not in PIVOT_AGG_WHITELIST:
+                errors.append(f"{tag}.aggfunc 非法，可选 {list(PIVOT_AGG_WHITELIST)}")
+            op["aggfunc"] = aggfunc
+
         elif kind == "rate":
             op["column"] = _resolve(raw.get("column"), columns, aliases, known, errors,
                                     f"{tag}.column", derived)
@@ -500,6 +662,9 @@ def validate_schema(
     if operations:
         kinds = [op.get("kind") for op in normalized if isinstance(op, dict)]
         analysis = set(kinds) & {"aggregate", "count", "rate", "pivot"}
+        # 纯排序/排名本身是合法的 ranking 任务，不强求聚合算子。
+        if task_type == "ranking":
+            analysis |= set(kinds) & {"sort", "rank"}
         if task_type != "detail" and not analysis:
             errors.append(f"task_type={task_type!r} 但 operations 没有聚合/计数/比率算子")
         if task_type == "proportion" and "rate" not in kinds:
@@ -693,6 +858,14 @@ def compile_schema(result: SchemaResult) -> CompileResult:
             # schema 输入侧的 count_group 只是解析标签，编译后统一为 summary。
             if task_type in ("detail", "count_group"):
                 task_type = "summary"
+
+        elif kind == "pivot":
+            steps.append({
+                "op": "pivot", "index": list(op["index"]),
+                "columns": op["columns"], "values": op["values"],
+                "aggfunc": op.get("aggfunc", "sum"),
+            })
+            task_type = "pivot"
 
         elif kind == "rate":
             aggregate_indices.append(len(steps))
@@ -973,6 +1146,20 @@ _FEWSHOTS = [
             "assumptions": [],
         },
     },
+    {
+        # 英文列输入必须由输入 columns 决定，不得照抄上面示例的中文列名。
+        "intent": "Count rows in 2026 where city equals Fuzhou, then count by district",
+        "output": {
+            "version": SCHEMA_VERSION, "task_type": "summary",
+            "operations": [
+                {"kind": "date_filter", "column": "closed_at", "year": 2026},
+                {"kind": "filter", "logic": "and",
+                 "conditions": [{"column": "city", "operator": "eq", "value": "Fuzhou"}]},
+                {"kind": "count", "by": ["district"], "alias": "rows", "sort": True},
+            ],
+            "assumptions": [],
+        },
+    },
 ]
 
 
@@ -1016,10 +1203,15 @@ def build_schema_system() -> str:
         "7. 明细提取 → task_type=detail，不要凭空添加 aggregate/count。",
         "8. 提到「条数/数量/每个X几条」→ 必须有 count 算子，不能只做 date_part。",
         "9. 描述里没有的口径不要补；确实需要解释的写在 assumptions 里。",
-        "10. 如果描述引用 columns 中不存在的列，不得猜测替代列，也不要在 assumptions 写「不存在/未找到」假设。",
+        "10. 如果描述引用 columns 中不存在的列，必须写进 unresolved_columns，不得猜测替代列；"
+        "assumptions 只写口径说明，不能当作拒绝信号。",
         "11. true_label 必须是满足 condition 的那一类；numerator=hit 取 true_label，"
         "numerator=miss 取 false_label。例如 condition=isna、true_label=未成交、"
-        "目标未成交率时 numerator 必须是 hit。",
+        "目标未成交率时 numerator 必须是 hit。"
+        "若目标率本身直接描述空值类（xx为空率/空值率/缺失率/未成交率且 condition=notna），"
+        "则 numerator 必须指向空值那一类：condition=notna 时用 numerator=miss，"
+        "condition=isna 时用 numerator=hit。目标类别以 alias/target_label 的语义为准，"
+        "不要因为默认 hit 而忽略「为空/未」这类否定词。",
         "12. 只输出一个合法 JSON 对象，键和字符串值用双引号，不能有注释、尾逗号或代码围栏。",
         "",
         "完整示例（严格照此结构与完整度输出）：",
@@ -1038,17 +1230,27 @@ def parse_intent_schema(
     sources: Optional[Dict[str, Any]] = None,
     source_columns: Optional[Dict[str, Sequence[str]]] = None,
     max_attempts: int = 2,
+    extra_validator: Optional[Callable[[SchemaResult], Sequence[str]]] = None,
+    repair_instruction: Optional[str] = None,
 ) -> Tuple[Optional[SchemaResult], Dict[str, Any]]:
     """调用真实 LLM 把描述解析为结构化意图；失败时返回 (None, meta)。
 
     校验不通过时把错误码回灌模型重试；不修改任何校验规则，也不退回关键词猜测。
+    ``extra_validator`` 让调用方把「编译步骤契约校验」也纳入同一回灌链路：
+    传入时它接收已通过 Schema 校验的结果，返回非空错误列表即视为本轮失败。
     """
     from llm_provider import LLMError, parse_json_response
 
     started = time.monotonic()
     system = build_schema_system()
-    user = json.dumps(build_schema_payload(intent, columns, aliases, sources, source_columns),
-                      ensure_ascii=False)
+    payload = build_schema_payload(intent, columns, aliases, sources, source_columns)
+    if repair_instruction:
+        # 语义复评的问题码回灌：只追加到 instruction，不改动 Schema 结构约束。
+        payload["instruction"] = (
+            str(payload.get("instruction", "")).strip()
+            + "\n语义复评发现以下问题，请修正 Schema：" + repair_instruction
+        ).strip()
+    user = json.dumps(payload, ensure_ascii=False)
     meta: Dict[str, Any] = {"version": SCHEMA_VERSION, "attempts": 0, "errors": [],
                             "llm_errors": []}
     result: Optional[SchemaResult] = None
@@ -1058,27 +1260,40 @@ def parse_intent_schema(
         meta["attempts"] += 1
         try:
             raw = provider.complete(system, user)
-            payload = parse_json_response(raw)
+            parse_flags: Dict[str, Any] = {}
+            payload = parse_json_response(raw, repair_flags=parse_flags)
         except (LLMError, ValueError, TypeError) as exc:
             meta["llm_errors"].append(str(exc)[:300])
             last_errors = [f"LLM 响应解析失败：{str(exc)[:200]}"]
             last_codes = ["llm_parse_failed"]
         else:
-            known_columns = list(dict.fromkeys(
-                list(columns)
-                + [str(c) for group in (source_columns or {}).values() for c in group]
-            ))
-            result = validate_schema(
-                payload, known_columns, aliases,
-                source_names=sorted(str(k) for k in (sources or {}).keys()),
-            )
-            last_errors = list(result.errors)
-            last_codes = list(result.error_codes)
-            if result.ok:
-                meta["errors"] = []
-                meta["error_codes"] = []
-                meta["elapsed"] = round(time.monotonic() - started, 3)
-                return result, meta
+            # 截断 JSON 被「补齐括号」后虽可解析，但内容可能不完整；必须强制回灌，
+            # 不能当成合法 Schema 直接采用。
+            if parse_flags.get("bracket_repaired"):
+                meta.setdefault("json_repairs", []).append("bracket_repaired")
+                last_errors = ["LLM 响应 JSON 被截断后补齐，内容可能不完整，必须重新输出完整 JSON"]
+                last_codes = [TRUNCATED_JSON_REPAIRED]
+            else:
+                known_columns = list(dict.fromkeys(
+                    list(columns)
+                    + [str(c) for group in (source_columns or {}).values() for c in group]
+                ))
+                result = validate_schema(
+                    payload, known_columns, aliases,
+                    source_names=sorted(str(k) for k in (sources or {}).keys()),
+                )
+                last_errors = list(result.errors)
+                last_codes = list(result.error_codes)
+                if result.ok and extra_validator is not None:
+                    compile_errors = [str(e) for e in extra_validator(result)]
+                    if compile_errors:
+                        last_errors = compile_errors
+                        last_codes = [COMPILE_STEPS_INVALID]
+                if result.ok and not last_errors:
+                    meta["errors"] = []
+                    meta["error_codes"] = []
+                    meta["elapsed"] = round(time.monotonic() - started, 3)
+                    return result, meta
         if attempt + 1 < max_attempts:
             repair = json.loads(user)
             repair["instruction"] = (

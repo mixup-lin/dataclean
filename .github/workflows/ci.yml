@@ -27,16 +27,40 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install -r requirements-dev.txt
+          pip install -r requirements.lock.txt
 
       - name: Syntax check
         run: python -m compileall -q .
 
       - name: Unit and integration tests
-        # 真实在线模型测试默认跳过（需 RUN_REAL_LLM_TESTS=1 + 密钥），
+        # 真实在线模型测试默认跳过：
+        # 提示词真评需 RUN_REAL_LLM_TESTS=1，Schema 真评需 LLM_API_KEY。
         # 本作业验证的是离线可复现的编译/执行/生成门禁链路。
         run: pytest -q
+
+      - name: Offline end-to-end verify scripts
+        # 脚本化 Provider 的 /plan → /execute → /result 矩阵，不调用真实 LLM。
+        run: |
+          python verify_scenario_matrix.py
+          python verify_sqlite_matrix.py
+          python verify_industry_matrix.py
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: webui/package-lock.json
+
+      - name: Frontend mount / submit contracts (jsdom)
+        working-directory: webui
+        run: |
+          npm ci
+          npm run verify
+
+      - name: Frontend build consistency
+        working-directory: webui
+        run: node build.mjs --check
 
       - name: Generation quality gate (optional, needs key)
         if: ${{ github.event_name == 'workflow_dispatch' }}
@@ -47,4 +71,30 @@ jobs:
             RUN_REAL_LLM_TESTS=1 pytest -q tests/test_prompt_engineering.py
           else
             echo "LLM_API_KEY 未配置，跳过真实模型门禁"
+          fi
+
+  real-llm-schema:
+    # 唯一覆盖 /plan → /execute → /result 真实模型链路的门禁；手动触发，
+    # 通过 workflow_dispatch 注入 secrets，不进入普通 push/PR 作业。
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.lock.txt
+      - name: Real LLM Schema chain gate
+        env:
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          RUN_REAL_LLM_SCHEMA_TESTS: "1"
+        run: |
+          if [ -z "$LLM_API_KEY" ]; then
+            echo "LLM_API_KEY 未配置，跳过真实 Schema 链路门禁"
+          else
+            pytest -q tests/test_real_llm_schema.py
           fi

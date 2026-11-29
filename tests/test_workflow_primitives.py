@@ -5,7 +5,6 @@
 """
 from __future__ import annotations
 
-import html
 import json
 from pathlib import Path
 
@@ -19,6 +18,7 @@ from ops.builtin.value_ops import apply_expr, parse_expression
 from ops.intent import parse_workflow_intent
 from ops.prompt_kit import primary_family
 from ops.rule_eval import evaluate_rule, format_issues
+from tests.harness_common import extract_rule_json, provider_context
 from tests.provider_fixture import FixtureProvider
 
 INTENT = (
@@ -66,12 +66,6 @@ def _month_frame() -> pd.DataFrame:
 
 def _state(tmp_path: Path):
     return webapp.AppState(str(tmp_path / "out"))
-
-
-_RULE_AREA = __import__("re").compile(
-    r'<textarea class="code" name="rule_json" rows="16"[^>]*>(.*?)</textarea>',
-    __import__("re").S,
-)
 
 
 def _bad_rule(path: str) -> dict:
@@ -139,20 +133,14 @@ def test_frontend_flow_runs_full_formula_quarter_workflow(tmp_path):
     _frame().to_csv(path, index=False, encoding="utf-8-sig")
     state = _state(tmp_path)
 
-    original = rules.get_provider
-    rules.get_provider = lambda: FixtureProvider(rule=_bad_rule(str(path)))
-    try:
+    with provider_context(FixtureProvider(rule=_bad_rule(str(path)))):
         reply = webapp.handle_request("POST", "/plan", {}, {
             "intent": [INTENT], "source_path": [str(path)], "source_format": ["csv"],
             "columns": [",".join(COLUMNS)], "formats": ["csv"], "report": ["1"],
             "generation_path": ["legacy"],
         }, state)
-    finally:
-        rules.get_provider = original
     assert reply.status == 200, reply.body[:800]
-    match = _RULE_AREA.search(reply.body)
-    assert match
-    rule = json.loads(html.unescape(match.group(1)))
+    rule = extract_rule_json(reply.body)
 
     ops = [s["op"] for s in rule["steps"]]
     assert ops == ["dedupe", "filter", "expr", "date_part", "dropna", "filter",
@@ -269,20 +257,14 @@ def test_frontend_flow_filters_2026_for_monthly_ratio(tmp_path):
     _month_frame().to_csv(path, index=False, encoding="utf-8-sig")
     state = _state(tmp_path)
 
-    original = rules.get_provider
-    rules.get_provider = lambda: FixtureProvider(rule=_bad_rule(str(path)))
-    try:
+    with provider_context(FixtureProvider(rule=_bad_rule(str(path)))):
         reply = webapp.handle_request("POST", "/plan", {}, {
             "intent": [INTENT_MONTH], "source_path": [str(path)], "source_format": ["csv"],
             "columns": [",".join(COLUMNS)], "formats": ["csv"], "report": ["1"],
             "generation_path": ["legacy"],
         }, state)
-    finally:
-        rules.get_provider = original
     assert reply.status == 200, reply.body[:800]
-    match = _RULE_AREA.search(reply.body)
-    assert match
-    rule = json.loads(html.unescape(match.group(1)))
+    rule = extract_rule_json(reply.body)
 
     ops = [step["op"] for step in rule["steps"]]
     assert ops == [

@@ -5,6 +5,10 @@
 → /plan 生成并修复规则 → /execute 执行 → /result 查看 → 独立期望值断言。
 产物：output/industry_scenario_report.md、output/industry_scenario_results.json、
 output/industry_samples/<dataset>/<variant>.csv。
+
+重要：链路中的模型响应为测试侧**脚本化响应／非真实 LLM**（按固定顺序返回
+非法 JSON / 语义错误规则 / 正确规则），不代表在线模型正确率；真实 LLM 基线只引用
+``measure_prompt_accuracy.py`` / ``evaluate_schema_accuracy.py`` 的报告。
 """
 from __future__ import annotations
 
@@ -14,6 +18,7 @@ from typing import Any, Dict, List
 
 import pandas as pd
 
+from tests.harness_common import remove_own_artifacts
 from tests.industry_datasets import DATASETS, build_frame, write_sample
 from tests.industry_harness import (
     check_scenario, generation_check, prepare_scenario, run_scenario,
@@ -58,6 +63,8 @@ def _cases() -> List[tuple]:
 
 
 def main() -> int:
+    # 只清理本脚本自己生成的两个报告文件；行业样例与运行目录保留供人工抽查。
+    remove_own_artifacts([REPORT, RESULT_JSON])
     SAMPLES.mkdir(parents=True, exist_ok=True)
     base = SAMPLES / "_runs"
 
@@ -121,12 +128,16 @@ def main() -> int:
     lines: List[str] = [
         "# 多行业数据集与场景化组合测试方案 / 验证报告",
         "",
+        "> **脚本化响应／非真实 LLM**：模型输出由测试侧 ScriptedProvider 按固定顺序"
+        "返回（①非法 JSON ②语义错误规则 ③正确规则），验证的是解析回灌、自检修复与"
+        "执行链路，**不是在线模型正确率**。真实 LLM 基线只引用 "
+        "`output/prompt_quality_report.json` / `output/schema_accuracy_report.md`。",
+        "",
         f"验证链路：**自然语言描述 → 脚本化 LLM 响应 → `/plan` 生成规则 → "
         f"`/execute` 执行 → `/result` 查看 → 独立期望值断言**。"
         f"共 {len(records)} 个用例，通过 {passed} 个。",
         "",
-        "脚本化模型按固定顺序返回：①非法 JSON（验证解析失败回灌）；"
-        "②语义错误规则（验证自检/修复）；③正确规则。测试从未把答案规则直接提交给 `/execute`。",
+        "测试从未把答案规则直接提交给 `/execute`。",
         "",
         "## 一、数据集清单",
         "",

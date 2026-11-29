@@ -19,6 +19,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
@@ -29,6 +30,10 @@ RUNNING = "running"
 DONE = "done"
 FAILED = "failed"
 ACTIVE = (QUEUED, RUNNING)
+
+
+class TooManyActiveJobs(RuntimeError):
+    """同时运行的后台任务已达上限；调用方应返回 429 而不是继续排队。"""
 
 
 @dataclass
@@ -83,10 +88,17 @@ class Job:
 class JobManager:
     """线程安全的后台任务注册表。"""
 
-    def __init__(self, max_jobs: int = 80) -> None:
+    def __init__(self, max_jobs: int = 80, max_active: int = 4) -> None:
         self._lock = threading.Lock()
         self._jobs: "OrderedDict[str, Job]" = OrderedDict()
         self._max_jobs = max(10, int(max_jobs))
+        # 并发上限：避免无鉴权工作台被提交海量任务后线程/LLM 费用暴涨。
+        self._max_active = max(1, int(max_active))
+        self._executor = ThreadPoolExecutor(
+            max_workers=self._max_active, thread_name_prefix="dc-job"
+        )
+        # 任务终态通知：wait() 用事件唤醒，避免 0.02s 忙轮询。
+        self._done = threading.Event()
 
     def submit(
         self,
@@ -103,21 +115,27 @@ class JobManager:
             meta=dict(meta or {}),
         )
         with self._lock:
+            active = sum(1 for j in self._jobs.values() if j.status in ACTIVE)
+            if active >= self._max_active:
+                raise TooManyActiveJobs(
+                    f"同时运行的任务已达上限 {self._max_active}，请稍后重试"
+                )
             self._jobs[job_id] = job
             self._prune_locked()
-        thread = threading.Thread(
-            target=self._run, args=(job_id, fn),
-            name=f"dc-{kind}-{job_id}", daemon=True,
-        )
-        thread.start()
+        self._executor.submit(self._run, job_id, fn)
         LOGGER.info("后台任务已提交 id=%s kind=%s label=%s", job_id, kind, label)
         return job_id
 
     def _prune_locked(self) -> None:
-        while len(self._jobs) > self._max_jobs:
-            old_id, old = self._jobs.popitem(last=False)
-            if old.status in ACTIVE:
-                LOGGER.warning("丢弃仍在运行的过期任务记录 %s", old_id)
+        # 只淘汰终态记录：ACTIVE（queued/running）任务若被弹出，后台线程
+        # 仍在跑但记录消失，进度查询结果会凭空变 None。若当前全部 ACTIVE，
+        # 允许注册表临时超过上限，待任务结束后由后续提交回收。
+        for job_id, job in list(self._jobs.items()):
+            if len(self._jobs) <= self._max_jobs:
+                break
+            if job.status in ACTIVE:
+                continue
+            self._jobs.pop(job_id, None)
 
     def _run(self, job_id: str, fn: Any) -> None:
         with self._lock:
@@ -159,6 +177,8 @@ class JobManager:
                     cur.message = "执行完成"
                     cur.result = result
                     cur.finished_at = time.time()
+        finally:
+            self._done.set()
 
     def get(self, job_id: str) -> Optional[Job]:
         with self._lock:
@@ -182,14 +202,15 @@ class JobManager:
     def wait(self, job_id: str, timeout: float = 10.0) -> Optional[Dict[str, Any]]:
         """测试/脚本用：阻塞等待任务结束，返回最终快照。"""
         deadline = time.monotonic() + max(0.0, timeout)
-        while time.monotonic() < deadline:
+        while True:
             snap = self.snapshot(job_id)
-            if snap is None:
-                return None
-            if snap["status"] not in ACTIVE:
+            if snap is None or snap["status"] not in ACTIVE:
                 return snap
-            time.sleep(0.02)
-        return self.snapshot(job_id)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return snap
+            self._done.wait(timeout=min(remaining, 0.5))
+            self._done.clear()
 
 
 _MANAGER: Optional[JobManager] = None

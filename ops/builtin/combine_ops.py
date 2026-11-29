@@ -10,7 +10,7 @@ from ops.constants import JOIN_HOWS, as_list
 from ops.errors import RuleValidationError
 from ops.registry import OpSpec, ParamSpec, register_op
 from ops.primitives import as_cols
-from sources import join_frames, union_frames
+from ops.frame_ops import join_frames, union_frames
 
 
 def apply_join(df: pd.DataFrame, step: Dict[str, Any], frames=None, ctx=None) -> Tuple[pd.DataFrame, str]:

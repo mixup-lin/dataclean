@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import pandas as pd
 
-from etl_pipeline import _fmt_num
+from formatting import _fmt_num
 
 LOGGER = logging.getLogger("etl")
 
@@ -128,12 +128,17 @@ def _overall_numeric(df: pd.DataFrame, exclude: Sequence[str] = ()) -> str:
     numeric = _numeric_cols(df, exclude)
     if not numeric:
         return ""
-    # 跳过排名列与分子分母，优先选择取值范围更大的数值列
-    for col in numeric:
-        if "排名" in col:
-            continue
-        return col
-    return numeric[0]
+    # 跳过排名列与分子/分母列，按实际取值范围选择主数值列（与注释一致）。
+    candidates = [
+        c for c in numeric
+        if not any(k in str(c) for k in ("排名", "分子", "分母"))
+    ] or numeric
+
+    def spread(col: str) -> float:
+        values = pd.to_numeric(df[col], errors="coerce").dropna()
+        return float(values.max() - values.min()) if len(values) else 0.0
+
+    return max(candidates, key=spread)
 
 
 def _find_col(df: pd.DataFrame, *names: str) -> str:
@@ -472,9 +477,15 @@ def _rate_profile(df: pd.DataFrame, rule: Dict[str, Any], **_: Any) -> TaskProfi
     total = hit + miss
     num_count = miss if numerator == "miss" else hit
     den_count = {"total": total, "hit": hit, "miss": miss}.get(denominator, total)
-    rate = round(num_count / den_count * 100, 2) if den_count else 0.0
-    complement_rate = round((total - num_count) / total * 100, 2) if total else 0.0
-    ratio = round(hit / miss, 4) if miss else 0.0
+    # 执行层 rate 算子在分母为 0 时保留 NaN（未定义）；画像层不得把
+    # "未定义" 显示成 0.0。已算出的结果列是权威口径，优先直接读取。
+    computed = pd.to_numeric(df[alias], errors="coerce").dropna() if alias in df.columns else []
+    if len(computed):
+        rate = round(float(computed.iloc[0]), 2)
+    else:
+        rate = round(num_count / den_count * 100, 2) if den_count else None
+    complement_rate = round((total - num_count) / total * 100, 2) if total else None
+    ratio = round(hit / miss, 4) if miss else None
     dim = next((c for c in _as_cols(step.get("by")) if c in df.columns), "")
     title = (f"{dim + ' ' if dim else ''}{alias}"
              + ("" if alias.endswith("分析") else "分析"))
@@ -484,13 +495,16 @@ def _rate_profile(df: pd.DataFrame, rule: Dict[str, Any], **_: Any) -> TaskProfi
         primary_dim=dim,
         value_col=alias if alias in df.columns else ratio_col,
         kpis=[
-            _kpi(alias, rate, f"{num_label}数 / {den_count_col}", "%"),
+            _kpi(alias, "未定义" if rate is None else rate,
+                 f"{num_label}数 / {den_count_col}", "%"),
             _kpi(f"{true_label}数", int(hit), f"{step.get('column', '')} 满足条件"),
             _kpi(f"{false_label}数", int(miss), f"{step.get('column', '')} 不满足条件"),
             _kpi("样本总量", int(total), "筛选后参与比较的全部记录"),
-            _kpi(f"{true_label}/{false_label}", ratio, "两类条数之比"),
+            _kpi(f"{true_label}/{false_label}", "未定义" if ratio is None else ratio,
+                 "两类条数之比"),
             _kpi(f"{false_label if numerator == 'hit' else true_label}率",
-                 complement_rate, "互补类 / 总数", "%"),
+                 "未定义" if complement_rate is None else complement_rate,
+                 "互补类 / 总数", "%"),
         ],
         charts=[{
             "kind": "donut", "title": f"{true_label} 与 {false_label} 构成",
@@ -499,8 +513,10 @@ def _rate_profile(df: pd.DataFrame, rule: Dict[str, Any], **_: Any) -> TaskProfi
         tables=[_main_table(df, f"{alias}结果表：两类条数 / 总数 / {alias} / {ratio_col}")],
         conclusion=(
             f"共 {_fmt_num(total)} 条，{true_label} {_fmt_num(hit)} 条、"
-            f"{false_label} {_fmt_num(miss)} 条，{alias} {rate:.2f}%；"
-            f"{true_label}/{false_label} = {ratio:.4f}。"
+            f"{false_label} {_fmt_num(miss)} 条，"
+            f"{alias} {'未定义' if rate is None else f'{rate:.2f}%'}"
+            f"；{true_label}/{false_label} = "
+            f"{'未定义' if ratio is None else f'{ratio:.4f}'}。"
         ),
         note=(
             f"{alias} = {num_count_col} / {den_count_col} × 100%；{ratio_col} = "
@@ -1099,8 +1115,11 @@ def build_profile(
             frame, rule, step_logs=step_logs, clean_report=clean_report,
             base_df=base_df, join_stats=join_stats,
         )
-    except Exception:  # noqa: BLE001 - 任意画像异常都退化为明细
-        return fallback_profile(frame)
+    except Exception as exc:  # noqa: BLE001 - 画像异常留日志，降级不静默
+        LOGGER.exception("任务画像构建失败，降级为明细视图：%s", type(exc).__name__)
+        profile = fallback_profile(frame)
+        profile.note = f"画像构建失败（{type(exc).__name__}）：{str(exc)[:160]}；已降级为明细视图"
+        return profile
 
     if not profile.tables:
         profile.tables = [_main_table(frame)]

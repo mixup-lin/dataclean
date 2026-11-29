@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, List, Sequence, Tuple
 
-from etl_pipeline import _esc, _fmt_num, _next_svg_id
+from formatting import _esc, _fmt_num, _next_svg_id
 
 PALETTE = [
     "#2563EB", "#0EA5E9", "#6366F1", "#06B6D4", "#8B5CF6",

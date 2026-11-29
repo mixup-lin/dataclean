@@ -28,11 +28,12 @@ LLM 的输出只被当作**不可信文本**：先解析 JSON，再经白名单�
 from __future__ import annotations
 
 import json
+import threading
 import logging
 import re
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from llm_provider import (
     LLMError,
@@ -42,9 +43,11 @@ from llm_provider import (
     parse_json_response,
 )
 from ops import contract as _contract
+from ops.compiler import compile_rule as _compile_rule_exec
 from ops.compiler import reconcile_rule_columns as _reconcile_columns
 from ops.compiler import validate_steps as _validate_steps
 from ops.constants import TASK_TYPES
+from ops.guards import is_safe_local_path, validate_source_path
 from ops.intent import apply_intent_plan
 from ops.intent_schema import compile_schema as compile_intent_schema
 from ops.intent_schema import parse_intent_schema
@@ -512,8 +515,8 @@ def _check_source(
     path = source.get("path")
     if not isinstance(path, str) or not path.strip():
         errors.append(f"{prefix}.path 必须是非空字符串")
-    elif "\x00" in path or any(p in path for p in ("://",)):
-        errors.append(f"{prefix}.path 含非法字符或 URL，只允许本地文件路径")
+    elif not is_safe_local_path(path):
+        errors.append(f"{prefix}.path 含非法字符、URL 或 UNC 路径，只允许本地文件路径")
 
 
 def _check_multi_sources(sources: Any, errors: List[str]) -> None:
@@ -913,6 +916,44 @@ def _fix_step(step: Dict[str, Any], columns: List[str]) -> Optional[Dict[str, An
     return fixed
 
 
+def _ensure_ratio_null_pair(rule: Dict[str, Any], warnings: List[str]) -> None:
+    """比值型均价：在 expr 之前补分子/分母成对 notna 过滤。
+
+    legacy 生成路径没有 Schema 编译器那层补偿；模型常给出
+    ``expr(金额/面积) → aggregate(sum 金额 + sum 面积) → expr(Σ金额/Σ面积)``，
+    但漏掉 notna 过滤，导致空金额带着完整面积进入 Σ分母。这里做确定性补偿，
+    与 Schema 主路径保持同一数据口径。
+    """
+    steps = [s for s in (rule.get("steps") or []) if isinstance(s, dict)]
+    agg_idx = next((i for i, s in enumerate(steps) if s.get("op") == "aggregate"), None)
+    if agg_idx is None:
+        return
+    ratio_indices = [
+        i for i, s in enumerate(steps[:agg_idx])
+        if s.get("op") == "expr" and "/" in str(s.get("expression") or "")
+        and len(s.get("operands") or []) == 2
+    ]
+    if not ratio_indices:
+        return
+    pair = {str(v) for v in steps[ratio_indices[-1]].get("operands") or []}
+    existing: Set[str] = set()
+    for step in steps[:agg_idx]:
+        if step.get("op") != "filter":
+            continue
+        for cond in step.get("conditions") or []:
+            if isinstance(cond, dict) and str(cond.get("operator", "")).lower() == "notna":
+                existing.add(str(cond.get("column")))
+    missing = sorted(pair - existing)
+    if not missing:
+        return
+    insert_at = min(ratio_indices)
+    rule["steps"].insert(insert_at, {
+        "op": "filter", "logic": "and",
+        "conditions": [{"column": col, "operator": "notna"} for col in missing],
+    })
+    warnings.append("比值型均价：已补分子/分母成对 notna 过滤，避免空分子稀释 Σ分母")
+
+
 def sanitize_rule(
     rule: Dict[str, Any], columns: List[str]
 ) -> Tuple[Dict[str, Any], List[str]]:
@@ -1004,6 +1045,8 @@ def sanitize_rule(
     }
     out, col_warnings = reconcile_rule_columns(out, columns)
     warnings.extend(col_warnings)
+    # 比值型均价的成对 notna 补偿（legacy 路径）；Schema 主路径已在编译器内完成。
+    _ensure_ratio_null_pair(out, warnings)
     return out, warnings
 
 
@@ -1042,30 +1085,68 @@ def assert_valid_rule(rule: Dict[str, Any], columns: Optional[List[str]] = None)
         raise RuleValidationError(errors)
 
 
-def validate_source_path(
-    source: Dict[str, Any], allowed_root: Optional[Path] = None
-) -> Path:
-    """路径安全校验：必须存在、必须是普通文件、可选限制在工作区内。"""
-    raw = str(source.get("path", ""))
-    path = Path(raw)
-    if not path.is_absolute():
-        path = (Path.cwd() / path).resolve()
-    else:
-        path = path.resolve()
-    if not path.exists():
-        raise RuleValidationError([f"数据源不存在：{path}"])
-    if not path.is_file():
-        raise RuleValidationError([f"数据源不是文件：{path}"])
-    if allowed_root is not None:
-        root = Path(allowed_root).resolve()
-        if root not in path.parents and path != root:
-            raise RuleValidationError([f"数据源超出允许目录：{path}"])
-    return path
-
-
+# validate_source_path 统一由 ops.guards 提供，此处仅再导出以保持旧调用兼容。
 # ------------------------------------------------------------
 # 结构化意图 Schema 路径（v1.0，真实 LLM 调用，不依赖中文正则）
 # ------------------------------------------------------------
+# 执行层归一化后允许回写 Schema 的字段（类型/语义与 Schema 一致）。
+# 其余字段只记录差异，不做静默改写，避免把 aggregate.metrics 这类结构覆盖坏。
+_SCHEMA_SYNC_FIELDS: Dict[str, Tuple[str, ...]] = {
+    "dedupe": ("keys", "keep"),
+    "join": ("right", "how", "left_on", "right_on"),
+    "filter": ("conditions", "logic"),
+    "fill": ("columns", "method", "value"),
+    "outlier": ("column", "method", "action"),
+    "formula": ("column", "expression", "operands"),
+    "date_filter": ("column", "year", "quarter", "month", "start", "end", "recent_days"),
+    "date_part": ("column", "parts", "bucket"),
+    "dropna": ("columns",),
+    "aggregate": ("by",),
+    "count": ("by", "alias", "sort"),
+    "pivot": ("index", "columns", "values", "aggfunc"),
+    "rate": ("column", "condition", "true_label", "false_label", "target_label",
+             "alias", "numerator", "denominator", "by"),
+    "sort": ("by", "ascending"),
+    "select": ("columns",),
+}
+
+
+def _sync_schema_from_steps(
+    schema: Dict[str, Any], steps: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """把执行层归一化结果回写内嵌 Schema，返回逐字段差异（审计用）。
+
+    ``ops.compiler`` 会在执行前修正 rate 方向、剔除不可解析列等；若只改 steps
+    不改 Schema，规则复评与实际执行就会分叉。按 kind → op 映射逐个配对，
+    只回写语义等价的字段，并记录 ``{kind, field, before, after}``。
+    """
+    from ops.registry import SCHEMA_KIND_TO_OP
+
+    diffs: List[Dict[str, Any]] = []
+    op_steps: Dict[str, List[Dict[str, Any]]] = {}
+    for step in steps:
+        if isinstance(step, dict) and isinstance(step.get("op"), str):
+            op_steps.setdefault(step["op"], []).append(step)
+    for op in (schema.get("operations") or []):
+        if not isinstance(op, dict):
+            continue
+        kind = str(op.get("kind", ""))
+        mapped = SCHEMA_KIND_TO_OP.get(kind, kind)
+        candidates = op_steps.get(mapped) or []
+        if not candidates:
+            continue
+        step = candidates.pop(0)
+        for field in _SCHEMA_SYNC_FIELDS.get(kind, ()):
+            if field not in step or op.get(field) == step[field]:
+                continue
+            diffs.append({
+                "kind": kind, "field": field,
+                "before": op.get(field), "after": step[field],
+            })
+            op[field] = step[field]
+    return diffs
+
+
 def generate_rules_from_schema(
     intent: str,
     source: Dict[str, Any],
@@ -1096,8 +1177,72 @@ def generate_rules_from_schema(
     p = provider or get_provider()
     info = describe_provider(p)
     alias_map, alias_warnings = parse_column_aliases(column_aliases, columns)
+    def _make_validator(holder: Dict[str, Any]) -> Callable[[Any], List[str]]:
+        """Schema 校验 + 执行层编译都纳入同一条 LLM 错误码回灌链路。"""
+
+        def _post_validate(result: Any) -> List[str]:
+            compiled = compile_intent_schema(result)
+            holder["compiled"] = compiled
+            draft: Dict[str, Any] = {
+                "version": RULE_VERSION,
+                "intent": intent,
+                "source": dict(source),
+                "task_type": compiled.task_type,
+                "steps": compiled.steps,
+                "intent_schema": result.to_dict(),
+            }
+            if sources:
+                draft["sources"] = {
+                    str(k): dict(v) for k, v in sources.items() if isinstance(v, dict)
+                }
+            # 先做步骤契约校验，避免编译层错误信息不够具体
+            errors = _validate_steps(compiled.steps, all_columns)
+            if errors:
+                return errors
+            try:
+                holder["plan"] = _compile_rule_exec(draft, all_columns)
+            except RuleValidationError as exc:
+                return list(getattr(exc, "errors", None) or []) or [str(exc)]
+            return []
+
+        return _post_validate
+
+    def _assemble(schema_obj: Any, holder: Dict[str, Any]):
+        """Schema/执行层编译产物 → 规则；steps 只有执行层一个来源。"""
+        compiled = holder.get("compiled") or compile_intent_schema(schema_obj)
+        errors = _validate_steps(compiled.steps, all_columns)
+        if errors:
+            raise RuleValidationError(errors)
+        schema_dict = schema_obj.to_dict()
+        rule: Dict[str, Any] = {
+            "version": RULE_VERSION,
+            "intent": intent,
+            "source": dict(source),
+            "options": {"fill_missing": "none", "outlier_method": "none"},
+            "task_type": compiled.task_type,
+            "steps": compiled.steps,
+            # 编译层据此从 Schema 字段读取意图，避免对已结构化的规则再做中文正则推断。
+            "intent_schema": schema_dict,
+            # 生成期列集合固化：执行层优先采用，避免表单列与真实源列探测
+            # 不一致时，口径在 reconcile_rule_columns 中被静默改写。
+            "columns_probed": list(all_columns),
+            "output": {"formats": list(DEFAULT_OUTPUT["formats"]), "report": True},
+        }
+        if sources:
+            cleaned = {str(k): dict(v) for k, v in sources.items() if isinstance(v, dict)}
+            cleaned.setdefault("main", dict(source))
+            rule["sources"] = cleaned
+        # 执行层编译失败直接硬失败：extra_validator 已经给过模型回灌机会，
+        # 这里若再静默保留 Schema 编译产物，就会出现"复评说对、执行口径不同"。
+        plan = holder.get("plan") or _compile_rule_exec(rule, all_columns)
+        rule["steps"] = plan.steps
+        diffs = _sync_schema_from_steps(schema_dict, plan.steps)
+        return rule, compiled, plan, schema_dict, diffs
+
+    holder: Dict[str, Any] = {}
     schema, schema_meta = parse_intent_schema(
-        intent, p, columns, alias_map, sources, source_columns, max_attempts=max_attempts
+        intent, p, columns, alias_map, sources, source_columns,
+        max_attempts=max_attempts, extra_validator=_make_validator(holder),
     )
     if schema is None:
         raise LLMError(
@@ -1105,27 +1250,57 @@ def generate_rules_from_schema(
             "parse",
             codes=schema_meta.get("error_codes") or [],
         )
-    compiled = compile_intent_schema(schema)
-    # 只校验步骤契约：完整 rule 尚未组装，validate_rule 会误报 source/version 缺失
-    errors = _validate_steps(compiled.steps, all_columns)
-    if errors:
-        raise RuleValidationError(errors)
-    rule: Dict[str, Any] = {
-        "version": RULE_VERSION,
-        "intent": intent,
-        "source": dict(source),
-        "options": {"fill_missing": "none", "outlier_method": "none"},
-        "task_type": compiled.task_type,
-        "steps": compiled.steps,
-        # 编译层据此从 Schema 字段读取意图，避免对已结构化的规则再做中文正则推断。
-        "intent_schema": schema.to_dict(),
-        "output": {"formats": list(DEFAULT_OUTPUT["formats"]), "report": True},
-    }
-    if sources:
-        cleaned = {str(k): dict(v) for k, v in sources.items() if isinstance(v, dict)}
-        cleaned.setdefault("main", dict(source))
-        rule["sources"] = cleaned
+    rule, compiled, plan, schema_dict, sync_diffs = _assemble(schema, holder)
     issues = evaluate_rule(rule, intent, all_columns, alias_map)
+
+    # 语义回灌：结构合法不代表回答了问题。把 issue code 定点回灌模型一次，
+    # 只有问题数严格减少才换版，避免"修一个坏一个"；脚本化 Provider 亦走同一链路。
+    repair_rounds = 0
+    if issues and max_attempts > 1:
+        hint = "；".join(format_issues(issues)[:8])
+        repair_holder: Dict[str, Any] = {}
+        try:
+            repaired, repaired_meta = parse_intent_schema(
+                intent, p, columns, alias_map, sources, source_columns,
+                max_attempts=1, extra_validator=_make_validator(repair_holder),
+                repair_instruction=hint,
+            )
+        except Exception as exc:  # noqa: BLE001 - 修复失败保留原版并留审计
+            LOGGER.warning("Schema 语义回灌失败：%s: %s", type(exc).__name__, exc)
+            repaired = None
+        if repaired is not None:
+            repair_rounds = 1
+            try:
+                cand_rule, cand_compiled, cand_plan, cand_schema, cand_diffs = _assemble(
+                    repaired, repair_holder
+                )
+                cand_issues = evaluate_rule(cand_rule, intent, all_columns, alias_map)
+                if len(cand_issues) < len(issues):
+                    rule, compiled, plan = cand_rule, cand_compiled, cand_plan
+                    schema_dict, sync_diffs = cand_schema, cand_diffs
+                    issues = cand_issues
+                    schema_meta = {
+                        **schema_meta,
+                        "attempts": int(schema_meta.get("attempts", 0))
+                        + int(repaired_meta.get("attempts", 0)),
+                        "semantic_repair": repaired_meta,
+                    }
+            except (RuleValidationError, LLMError) as exc:
+                LOGGER.warning("Schema 语义回灌产物不可用：%s", exc)
+
+    # 日期条件嵌套是 LLM 反复犯的结构错误：确定性提升，不猜业务语义。
+    codes = {getattr(i, "code", "") for i in issues}
+    if codes & {
+        "date_filter_nested", "missing_date_filter", "date_in_filter",
+        "date_range_in_filter", "date_eq_year",
+    }:
+        fixed, changed = repair_date_steps(rule, intent)
+        if changed and not validate_rule(fixed, all_columns):
+            fixed_issues = evaluate_rule(fixed, intent, all_columns, alias_map)
+            if len(fixed_issues) < len(issues):
+                rule, issues = fixed, fixed_issues
+                sync_diffs.extend(_sync_schema_from_steps(rule["intent_schema"], rule["steps"]))
+
     meta: Dict[str, Any] = {
         "provider": info.name,
         "mode": info.mode,
@@ -1134,9 +1309,11 @@ def generate_rules_from_schema(
         "degraded": False,
         "generation_path": "intent_schema",
         "intent_schema": schema_meta,
-        "schema": schema.to_dict(),
-        "compile_notes": compiled.notes,
+        "schema": schema_dict,
+        "compile_notes": compiled.notes + list(plan.warnings),
         "semantic_issues": format_issues(issues),
+        "repair_rounds": repair_rounds,
+        "schema_sync": sync_diffs,
         "llm_attempts": int(schema_meta.get("attempts", 0)),
         "elapsed": float(schema_meta.get("elapsed", 0.0)),
     }
@@ -1146,7 +1323,7 @@ def generate_rules_from_schema(
     if alias_warnings:
         meta["alias_warnings"] = alias_warnings
     LOGGER.info("结构化意图生成：%d 步，语义问题 %d，模型调用 %d 次",
-                len(compiled.steps), len(issues), meta["llm_attempts"])
+                len(rule["steps"]), len(issues), meta["llm_attempts"])
     return rule, meta
 
 
@@ -1506,7 +1683,7 @@ def probe_value_hints(
 
         # 与执行层共用路径守卫：统一解析/校验口径，避免探测与执行对同一路径
         # 得出不同结论。allowed_root 由调用方按需传入，本地工具默认不限制目录。
-        from ops.guards import validate_source_path
+        from ops.guards import is_safe_local_path, validate_source_path
         validated = validate_source_path(source)
         source = {**source, "path": str(validated)}
 
@@ -1547,21 +1724,60 @@ def probe_value_hints(
     return hints
 
 
+# 列探测缓存：一次 /plan 会对同一源探测 3-5 次，这里按 (源参数 + 文件指纹)
+# 缓存成功结果，避免重复打开文件 / SQLite 连接。文件变动由 mtime/size 自动失效。
+_PROBE_CACHE: Dict[Tuple[Any, ...], List[str]] = {}
+_PROBE_CACHE_LOCK = threading.Lock()
+_PROBE_CACHE_LIMIT = 128
+
+
 def probe_columns(
-    source: Dict[str, Any], limit: int = 200, strict: bool = False
+    source: Dict[str, Any], limit: int = 200, strict: bool = False,
+    allowed_root: Optional[Any] = None,
+) -> List[str]:
+    """带文件指纹缓存的列探测入口（失败不缓存，strict 仍会抛错）。"""
+    raw_path = str(source.get("path", ""))
+    key: Tuple[Any, ...] = (
+        raw_path, str(source.get("format", "csv")),
+        str(source.get("sqlite_table", "")), str(source.get("sqlite_query", "")),
+        str(source.get("excel_sheet", "")), str(source.get("encoding", "")),
+        int(limit), bool(strict),
+        tuple(str(p) for p in allowed_root) if isinstance(allowed_root, (list, tuple)) else str(allowed_root),
+    )
+    try:
+        stat = Path(raw_path).stat()
+        key += (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        pass
+    with _PROBE_CACHE_LOCK:
+        hit = _PROBE_CACHE.get(key)
+        if hit is not None:
+            return list(hit)
+    cols = _probe_columns_impl(source, limit=limit, strict=strict, allowed_root=allowed_root)
+    if cols:
+        with _PROBE_CACHE_LOCK:
+            _PROBE_CACHE[key] = list(cols)
+            if len(_PROBE_CACHE) > _PROBE_CACHE_LIMIT:
+                _PROBE_CACHE.pop(next(iter(_PROBE_CACHE)))
+    return cols
+
+
+def _probe_columns_impl(
+    source: Dict[str, Any], limit: int = 200, strict: bool = False,
+    allowed_root: Optional[Path] = None,
 ) -> List[str]:
     """轻量探测数据源列名，供规则校验与 Web 展示（只读表头，不载入全量）。
 
     ``strict=True`` 时不再吞掉错误，供 Web 在生成规则前明确提示
     「SQLite 表名 / 查询无效」，避免带着空列清单继续生成错误规则。
+    ``allowed_root`` 由 Web 层显式传入，避免探测阶段绕过路径白名单。
     """
     try:
         import pandas as pd
         from etl_pipeline import PipelineConfig
 
         # 与执行层共用路径守卫，统一路径解析口径；失败时下面的兜底返回空列表。
-        from ops.guards import validate_source_path
-        validated = validate_source_path(source)
+        validated = validate_source_path(source, allowed_root)
         source = {**source, "path": str(validated)}
 
         cfg = PipelineConfig(

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -18,7 +19,7 @@ import pandas as pd
 
 import display_templates as dt
 from charts_svg import render_chart
-from etl_pipeline import _esc, _fmt_num
+from formatting import _esc, _fmt_num
 from task_profile import TASK_LABELS, TaskProfile
 
 LOGGER = logging.getLogger("etl")
@@ -47,7 +48,18 @@ def _render_template(**values: Any) -> str:
     text = (PAGES / "report.html").read_text(encoding="utf-8")
     for key, value in values.items():
         text = text.replace("{{" + key + "}}", str(value))
+    # T9：模板键遗漏时不能把 {{KEY}} 原样泄漏到用户可见的报告里。
+    leftover = re.findall(r"\{\{\s*([A-Z_][A-Z0-9_]*)\s*\}\}", text)
+    if leftover:
+        raise ValueError(f"报告模板存在未替换占位符：{sorted(set(leftover))}")
     return text
+
+
+def _truncate_text(text: str, limit: int, suffix: str = "…") -> str:
+    """按字符数截断原文后再转义，避免切断 HTML 实体（如 ``&amp;``）。"""
+    if len(text) <= limit:
+        return text
+    return text[: max(limit - len(suffix), 0)] + suffix
 
 
 def _fmt(value: Any) -> str:
@@ -65,7 +77,8 @@ def _kpis_html(kpis: List[Dict[str, Any]]) -> str:
     for item in kpis:
         unit = str(item.get("unit") or "")
         value = item.get("value")
-        text = value if isinstance(value, str) else _fmt(value)
+        # 字符串值同样不可信：与 unit 一致统一转义后再拼 HTML。
+        text = _esc(str(value)) if isinstance(value, str) else _esc(_fmt(value))
         if unit and text not in ("—", ""):
             text = f"{text}<span class=\"unit\">{_esc(unit)}</span>"
         cards.append(
@@ -231,7 +244,7 @@ def _contract_html(
         "correlation": "相关矩阵与散点分布",
     }.get(profile.task_type, "任务结果表与关键指标")
     boxes = [
-        ("① 输入", f"{label}需求：{_esc(str(rule.get('intent') or '—'))[:180]}"),
+        ("① 输入", f"{label}需求：{_esc(_truncate_text(str(rule.get('intent') or '—'), 180))}"),
         ("② 执行", "算子链路：" + (" → ".join(ops[:10]) if ops else "无步骤")),
         ("③ 输出", output_text + "；产物落在当前运行目录。"),
     ]

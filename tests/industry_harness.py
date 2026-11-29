@@ -7,9 +7,7 @@ GET /result/<run_id>。模型响应由 ScriptedProvider 提供，模拟一次非
 """
 from __future__ import annotations
 
-import html
 import json
-import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -17,13 +15,10 @@ import pandas as pd
 
 import rules
 import webapp
+from tests.harness_common import extract_rule_json, provider_context
 from tests.industry_datasets import PRODUCT_DIM_ROWS, write_sample
 from tests.industry_scenarios import (
     IndustryScenario, ScenarioContext, make_context, scenario_by_id,
-)
-
-_RULE_AREA = re.compile(
-    r'<textarea class="code" name="rule_json" rows="16"[^>]*>(.*?)</textarea>', re.S
 )
 
 
@@ -98,22 +93,18 @@ def prepare_scenario(
 def run_scenario(ctx: ScenarioContext, out_dir: Path) -> Dict[str, Any]:
     state = webapp.AppState(str(out_dir))
     provider = provider_for(ctx)
-    original = rules.get_provider
-    rules.get_provider = lambda: provider
     record: Dict[str, Any] = {"provider": provider, "ctx": ctx}
-    try:
+    with provider_context(provider):
         plan = webapp.handle_request("POST", "/plan", {}, _form(ctx), state)
-    finally:
-        rules.get_provider = original
     record["plan_status"] = plan.status
     if plan.status != 200:
         record["error"] = plan.body[:600]
         return record
-    match = _RULE_AREA.search(plan.body)
-    if not match:
-        record["error"] = "/plan 页面未返回规则 JSON"
+    try:
+        rule = extract_rule_json(plan.body)
+    except AssertionError as exc:
+        record["error"] = str(exc)
         return record
-    rule = json.loads(html.unescape(match.group(1)))
     record["rule"] = rule
     record["ops"] = [str(s.get("op")) for s in rule.get("steps", []) if isinstance(s, dict)]
 

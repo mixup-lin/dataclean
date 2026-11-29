@@ -1,0 +1,32 @@
+# 依赖锁定：核心包来自本地验证环境（pandas 3.1.1 / pytest 9.2），
+# 可选/开发依赖按 requirements.txt 的已验证下界固定，CI 用本文件安装以保证可复现。
+# 更新方式：pip freeze > requirements.lock.txt 后补齐可选依赖的精确版本。
+
+certifi==2024.2.2
+charset-normalizer==3.3.2
+click==8.1.7
+colorama==0.4.6
+coverage==7.0.0
+et_xmlfile==2.0.0
+Flask==3.0.0
+idna==3.6
+iniconfig==2.3.1
+itsdangerous==2.1.2
+Jinja2==3.1.2
+lxml==5.1.0
+numpy==2.5.4
+openpyxl==3.1.5
+packaging==26.3
+pandas==3.1.1
+pillow==13.0.0
+pluggy==1.7.0
+Pygments==2.21.0
+pypdf==7.1.0
+pytest-cov==5.0.0
+pytest==9.2.0
+python-dateutil==4.0.0
+python-docx==1.1.0
+requests==2.31.0
+tzdata==2026.6
+urllib3==2.2.1
+Werkzeug==3.0.1

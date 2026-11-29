@@ -9,21 +9,42 @@
    由 pytest 在用例结束时自动恢复，避免污染其他用例。
 
 辅助函数保持「薄」：不做断言、不做重试，方便被多个测试文件组合使用。
+规则 textarea 正则与 Provider 注入统一收敛到 ``tests.harness_common``，避免
+多份拷贝（含 ``__import__("re")`` 写法）各自漂移。
 """
 from __future__ import annotations
 
-import html
-import json
-import re
+import shutil
+from pathlib import Path
 from typing import Any, Dict
 
-import rules
+import pytest
 
-# 与 verify_scenario_matrix.py:22 一致：/plan 页面把规则写进该 textarea。
-_RULE_AREA = re.compile(
-    r'<textarea class="code" name="rule_json" rows="16"[^>]*>(.*?)</textarea>',
-    re.S,
-)
+import rules
+from tests.harness_common import extract_rule_json
+
+_ROOT = Path(__file__).resolve().parents[1]
+_LOTS = _ROOT / "lots.csv"
+_LOTS_TEMPLATE = Path(__file__).resolve().parent / "fixtures" / "lots_template.csv"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def ensure_lots_sample():
+    """干净环境（含 CI）无 lots.csv 时，用去敏小样本临时补齐。
+
+    大量历史测试以相对路径 ``lots.csv`` 为默认数据源；真实业务数据属于
+    本地敏感文件且被 gitignore，不能提交。这里仅在文件缺失时复制模板，
+    会话结束后删除；若用户本地已有真实数据则不触碰。
+    """
+    created = False
+    if not _LOTS.exists():
+        shutil.copyfile(_LOTS_TEMPLATE, _LOTS)
+        created = True
+    try:
+        yield
+    finally:
+        if created and _LOTS.exists():
+            _LOTS.unlink()
 
 
 def extract_rule_from_plan_body(body: str) -> Dict[str, Any]:
@@ -41,24 +62,14 @@ def extract_rule_from_plan_body(body: str) -> Dict[str, Any]:
     Raises:
         AssertionError: 页面未包含规则 textarea，或内容不是合法 JSON。
     """
-    match = _RULE_AREA.search(body or "")
-    if not match:
-        raise AssertionError("/plan 页面未返回规则 JSON textarea")
-    raw = html.unescape(match.group(1))
-    try:
-        rule = json.loads(raw)
-    except (TypeError, ValueError) as exc:  # pragma: no cover - 防御性分支
-        raise AssertionError(f"/plan 规则 JSON 解析失败：{exc}") from exc
-    if not isinstance(rule, dict):
-        raise AssertionError("/plan 规则 JSON 必须是对象")
-    return rule
+    return extract_rule_json(body)
 
 
 def patch_provider(monkeypatch: Any, provider: Any) -> Any:
     """把 ``rules.get_provider`` 替换为给定 Provider，并在用例结束时恢复。
 
     使用 pytest 的 ``monkeypatch`` fixture，因此会在测试 teardown 时自动还原，
-    不影响同一进程里的其他用例（现有 791 passed 不会被污染）。
+    不影响同一进程或 xdist 下的其他用例（流水线通过数见最近一次验证报告）。
 
     ``provider`` 只需实现 ``llm_provider.LLMProvider`` 协议：``complete``
     方法；可选 ``complete_vision`` / ``name`` / ``mode`` / ``model`` /

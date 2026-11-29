@@ -124,7 +124,12 @@ def apply_rate(
     alias = rate_alias(step)
     true_col, false_col = f"{t}数", f"{f}数"
     ratio_col = f"{t}{f}比"
-    num_col = true_col if numerator_of(step) == "hit" else false_col
+    num, den = numerator_of(step), denominator_of(step)
+    if num == den:
+        raise RuleValidationError([
+            f"rate 的 numerator 与 denominator 不能同为 {num!r}（否则恒为 100%）"
+        ])
+    num_col = true_col if num == "hit" else false_col
     den_col = _denominator_label(step)
 
     work = pd.DataFrame(index=df.index)
@@ -144,22 +149,24 @@ def apply_rate(
         ordered = [true_col, false_col, "总数"]
     numerator = pd.to_numeric(out[num_col], errors="coerce").fillna(0)
     denominator = pd.to_numeric(out[den_col], errors="coerce").replace(0, np.nan)
-    out[alias] = (numerator / denominator * 100).round(4).fillna(0.0)
+    # 分母为 0 时比率未定义，保留 NaN，不能填 0% 冒充真实结果
+    out[alias] = (numerator / denominator * 100).round(4)
     if ratio_col != alias:
         out[ratio_col] = (
             pd.to_numeric(out[true_col], errors="coerce")
             / pd.to_numeric(out[false_col], errors="coerce").replace(0, np.nan)
-        ).round(4).fillna(0.0)
+        ).round(4)
     columns = [c for c in ordered + [alias, ratio_col]
                if c in out.columns and c not in ("_hit", "_n")]
     seen: set = set()
     columns = [c for c in columns if not (c in seen or seen.add(c))]
     out = out[columns]
-    rate_value = out[alias].iloc[0] if len(out) else 0.0
+    rate_value = out[alias].iloc[0] if len(out) else float("nan")
+    rate_text = "未定义" if pd.isna(rate_value) else f"{rate_value}%"
     note = (
         f"二分类比率（{describe_condition(cond)}）：{t} {int(out[true_col].iloc[0])} / "
         f"{f} {int(out[false_col].iloc[0])}，"
-        f"{alias} = {num_col}/{den_col} = {rate_value}%"
+        f"{alias} = {num_col}/{den_col} = {rate_text}"
     )
     return out, note
 
@@ -207,6 +214,9 @@ def _validate(step, known, tag, errors) -> None:
     den = step.get("denominator")
     if den is not None and isinstance(den, str) and den.strip().lower() not in DENOMINATORS:
         errors.append(f"{tag}.denominator 必须是 {list(DENOMINATORS)}")
+    num, den = numerator_of(step), denominator_of(step)
+    if num == den:
+        errors.append(f"{tag}.numerator 与 denominator 不能同为 {num!r}（否则恒为 100%）")
     t, f = labels(step)
     if t == f:
         errors.append(f"{tag}.true_label 与 false_label 不能相同")

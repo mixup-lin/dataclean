@@ -37,7 +37,7 @@ def apply_cast(df, step, frames=None, ctx=None):
         elif to == "str":
             frame[col] = frame[col].astype("string")
         elif to == "datetime":
-            frame[col] = pd.to_datetime(frame[col], errors="coerce", format="mixed")
+            frame[col] = to_datetime_series(frame[col])
         elif to == "category":
             frame[col] = frame[col].astype("category")
         elif to == "bool":
@@ -106,7 +106,9 @@ def apply_string(df, step, frames=None, ctx=None):
         pattern = str(step.get("pattern", ""))
         if not pattern:
             raise RuleValidationError(["regex_extract 需要 pattern"])
-        out = text.str.extract(pattern, expand=False)
+        extracted = text.str.extract(pattern, expand=False)
+        # 多捕获组会返回 DataFrame；统一取第一组，保证结果是单列 Series
+        out = extracted.iloc[:, 0] if isinstance(extracted, pd.DataFrame) else extracted
     elif action == "slice":
         start = int(step.get("start", 0))
         stop = step.get("stop")
@@ -260,7 +262,8 @@ def apply_bin(df, step, frames=None, ctx=None):
     # 保持列名契约稳定，不中断全流程。
     if num.dropna().empty:
         frame = df.copy()
-        frame[into] = pd.Categorical([], categories=["缺失"], ordered=True)
+        # 列可能非空：必须按 DataFrame 行数构造，不能把 0 长 Categorical 赋上去
+        frame[into] = pd.Categorical(["缺失"] * len(df), categories=["缺失"], ordered=True)
         return frame, f"分箱 {into}：无有效数值，全部记为缺失"
     if isinstance(bins, list) and len(bins) >= 2:
         edges = [float(b) for b in bins]
@@ -299,7 +302,7 @@ def apply_derive(df, step, frames=None, ctx=None):
             result = left - right
         elif op == "mul":
             result = left * right
-        elif op in ("ratio", "pct_change"):
+        elif op in ("div", "ratio", "pct_change"):
             if isinstance(right, pd.Series):
                 result = left / right.replace(0, np.nan)
             elif right == 0:
@@ -309,7 +312,7 @@ def apply_derive(df, step, frames=None, ctx=None):
         elif op == "round":
             result = left.round(int(step.get("digits", 2)))
         else:
-            result = left / right
+            raise RuleValidationError([f"derive 未知 operator：{op}"])
     frame = df.copy()
     frame[step["column"]] = finite(result)
     return frame, f"派生列 {step['column']}"

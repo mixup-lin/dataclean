@@ -15,8 +15,12 @@ from ops.constants import FILTER_OPERATORS, LOGIC_OPERATORS, as_list
 from ops.errors import RuleValidationError
 from ops.primitives import numeric
 
-# 日期文本里「年份后紧跟分隔符」的形态：2026-03-08 / 2026/3/8 / 2026年3月8日
-_YEAR_TEXT = re.compile(r"((?:19|20)\d{2})[-/年.]")
+# 必须是**标准日期列**：年份后紧跟分隔符，且分隔符后是合法月份（可选日）。
+# 仅匹配「YYYY-任意字符」会把「2024-库存」这类货号误判成日期列。
+_YEAR_TEXT = re.compile(
+    r"^\s*((?:19|20)\d{2})[-/年.]\s*(?:0?[1-9]|1[0-2])(?!\d)"
+    r"(?:\s*[-/月.]\s*(?:0?[1-9]|[12]\d|3[01])(?!\d))?"
+)
 _YEAR_VALUE = re.compile(r"^(?:19|20)\d{2}$")
 
 _SYMBOLS = {
@@ -34,8 +38,8 @@ _SYMBOLS = {
 def _year_of(s: pd.Series) -> pd.Series:
     """从日期文本里抽取年份（字符串形态，规避时区与 pandas 版本差异）。
 
-    只认「4 位年份 + 日期分隔符」，因此 ``建成年份=2017`` 这类纯数字列
-    不会被误判为日期列，语义改写不会误伤普通数值/类别列。
+    只认「4 位年份 + 分隔符 + 合法月份」的标准日期文本，因此
+    ``建成年份=2017`` 纯数字列与 ``2024-库存`` 货号都不会被误判为日期列。
     """
     return s.astype("string").str.extract(_YEAR_TEXT, expand=False)
 
@@ -96,7 +100,12 @@ def condition_mask(df: pd.DataFrame, cond: Dict[str, Any]) -> pd.Series:
             mask = numeric(s).isin(targets)
         except (TypeError, ValueError):
             mask = s.astype(str).isin([str(v) for v in values])
-        return mask.fillna(False) if operator == "in" else ~mask.fillna(False)
+        matched = mask.fillna(False)
+        if operator == "in":
+            return matched
+        # "不在集合"只对有效值成立：NaN 既不属于也不"不属于"任何集合，
+        # 否则空值行会被大量纳入结果并扭曲占比口径。
+        return ~matched & s.notna()
 
     if operator == "between":
         if not isinstance(value, list) or len(value) != 2:
@@ -112,7 +121,10 @@ def condition_mask(df: pd.DataFrame, cond: Dict[str, Any]) -> pd.Series:
             if bool(dt.notna().any()):
                 lo = pd.to_datetime(str(value[0]), errors="coerce")
                 hi = pd.to_datetime(str(value[1]), errors="coerce")
-                if lo is not None and hi is not None:
+                # pandas 的 NaT 不是 None：必须用 pd.notna 判断，否则
+                # dt.between(NaT, NaT) 恒为 False，非法边界会静默筛出 0 行。
+                # 边界无法解析时继续走下方字符串比较，保证口径可回退且可审计。
+                if pd.notna(lo) and pd.notna(hi):
                     return dt.between(lo, hi, inclusive="both").fillna(False)
         except Exception:  # noqa: BLE001 - 解析失败则退回字符串比较
             pass

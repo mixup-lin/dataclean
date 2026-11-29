@@ -2,8 +2,8 @@
 """提示词工程回归测试。
 
 默认测试完全离线：校验路由、少样本、硬约束、自检清单与语义评测器。
-设置环境变量 RUN_REAL_LLM_TESTS=1 时，额外用真实模型跑 31 个场景矩阵，
-要求「生成即正确」比例 >= 90%。
+设置环境变量 RUN_REAL_LLM_TESTS=1 时，额外用真实模型跑 ``tests.prompt_scenarios.SCENARIOS``
+中全部场景，要求「生成即正确」比例 >= 90%。
 """
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ import pytest
 import rules
 from llm_provider import get_provider, parse_json_response
 from ops.prompt_kit import primary_family
+from ops.registry import op_names
 from ops.rule_eval import Issue, evaluate_rule
 from tests.prompt_scenarios import ALIASES, COLUMNS, SCENARIOS, SOURCE
 
@@ -143,6 +144,49 @@ def test_eval_catches_detail_summary_and_unknown_column():
         COLUMNS,
     ))
     assert {"detail_has_summary", "unknown_column", "wrong_task_type", "missing_fill"} <= codes
+
+
+# ------------------------------------------------------------
+# 离线：新增原语 / 行业规模场景的结构断言（不调用模型）
+# ------------------------------------------------------------
+NEW_OP_SCENARIOS = {s["id"]: s for s in SCENARIOS if "ops" in s}
+
+
+def test_prompt_scenarios_cover_new_primitives():
+    expected = {
+        "join-01": "join", "outlier-01": "outlier", "mask-01": "mask_pii",
+        "bin-01": "bin", "quality-01": "pct", "correlation-01": "corr",
+    }
+    names = set(op_names())
+    for sid, op in expected.items():
+        scenario = NEW_OP_SCENARIOS.get(sid)
+        assert scenario is not None, f"缺少提示词场景 {sid}"
+        assert op in scenario["ops"], (sid, scenario.get("ops"))
+        assert set(scenario["ops"]) <= names, (sid, scenario["ops"])
+
+
+def test_prompt_scenarios_scale_variants_cover_two_industries():
+    scaled = [s for s in SCENARIOS if s.get("scale", 1) > 1]
+    assert len({s.get("industry") for s in scaled}) >= 2, scaled
+    assert all(s.get("industry") and s.get("intent") for s in scaled)
+
+
+def test_new_scenarios_have_well_formed_prompt_schema():
+    names = set(op_names())
+    for scenario in NEW_OP_SCENARIOS.values():
+        system, user = rules.build_rule_prompt(
+            scenario["intent"], SOURCE, COLUMNS, column_aliases=_aliases()
+        )
+        payload = json.loads(user)
+        router = payload["task_router"]
+        assert payload.get("intent") == scenario["intent"]
+        assert payload.get("columns"), scenario["id"]
+        assert router["primary_family"] == scenario["family"], scenario["id"]
+        assert router["families"], scenario["id"]
+        allowed = payload["allowed_ops_for_intent"]
+        assert allowed and set(allowed) <= names, scenario["id"]
+        assert isinstance(router["required_ops"], list)
+        assert "【硬约束" in system and "【输出前最后核对" in system
 
 
 # ------------------------------------------------------------

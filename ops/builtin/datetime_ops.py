@@ -11,14 +11,25 @@ from typing import Any, Dict, List, Tuple
 import pandas as pd
 
 from ops.constants import DATE_DIFF_UNITS
+from ops.datetime_utils import to_datetime_series
 from ops.errors import RuleValidationError
 from ops.primitives import finite, require_columns
 from ops.registry import OpSpec, ParamSpec, register_op
 
 
 def _to_datetime(series: pd.Series) -> pd.Series:
-    """统一按 UTC 解析：带时区与不带时区的列相减不会因 tz 不一致而报错。"""
-    return pd.to_datetime(series, errors="coerce", format="mixed", utc=True)
+    """统一墙钟口径，与 date_filter / date_part 一致。
+
+    带时区的时间戳去掉 tz 但保留本地日期（不做 UTC 偏移），否则跨年账龄会因
+    UTC 换算错位一天；同时兼容旧 pandas 无 ``format="mixed"`` 的情况。
+    """
+    parsed = to_datetime_series(series)
+    if not pd.api.types.is_datetime64_any_dtype(parsed):
+        parsed = pd.to_datetime(parsed, errors="coerce")
+    tz = getattr(parsed.dt, "tz", None)
+    if tz is not None:
+        parsed = parsed.dt.tz_localize(None)
+    return parsed
 
 
 def apply_date_diff(df: pd.DataFrame, step: Dict[str, Any], frames=None, ctx=None) -> Tuple[pd.DataFrame, str]:

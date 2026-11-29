@@ -25,7 +25,14 @@ for (const [name, html] of Object.entries(pages)) {
   const vc = new VirtualConsole();
   vc.on("jsdomError", (e) => errors.push("jsdomError: " + e.message));
   vc.on("error", (...a) => errors.push("console.error: " + a.join(" ")));
-  vc.on("warn", (...a) => { /* 捕获 mount fallback 警告 */ errors.push("console.warn: " + a.join(" ")); });
+  // Naive UI / Vue 的无害告警（废弃 API、样式注入提示等）不应让挂载冒烟失败；
+  // 只把与本项目挂载回退相关的告警计入失败。
+  vc.on("warn", (...a) => {
+    var text = a.join(" ");
+    if (/DataClean Vue mount failed|falling back to SSR/i.test(text)) {
+      errors.push("console.warn: " + text);
+    }
+  });
 
   const dom = new JSDOM(html, {
     runScripts: "outside-only",

@@ -147,14 +147,17 @@ def test_custom_block_registration():
     frame = pd.DataFrame({"v": [1, 2]})
     ctx = _ctx(frame, {"steps": []})
 
-    @dt.register_block("_test_custom")
-    def _custom(block, ctx):
-        return "<div>custom-ok</div>"
+    try:
+        @dt.register_block("_test_custom")
+        def _custom(block, ctx):
+            return "<div>custom-ok</div>"
 
-    block = dt.BlockSpec("_test_custom", "自定义")
-    html = dt.render_section(block, ctx, "detail")
-    assert "custom-ok" in html
-    dt.BLOCK_RENDERERS.pop("_test_custom", None)
+        block = dt.BlockSpec("_test_custom", "自定义")
+        html = dt.render_section(block, ctx, "detail")
+        assert "custom-ok" in html
+    finally:
+        # 断言失败也必须还原全局注册表，避免污染后续用例。
+        dt.BLOCK_RENDERERS.pop("_test_custom", None)
 
 
 def test_table_block_truncates_rows():

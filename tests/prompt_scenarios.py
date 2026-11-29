@@ -3,6 +3,9 @@
 
 每个场景只给自然语言描述与真实列，不给答案规则；评测由
 ``ops.rule_eval.evaluate_rule`` 按任务族骨架判定。
+
+新增场景保持离线：``ops`` / ``industry`` / ``scale`` 只是元数据，供 tests 下的
+schema 结构断言使用；默认 pytest 不调用真实模型。
 """
 from __future__ import annotations
 
@@ -57,6 +60,29 @@ SCENARIOS: List[Dict[str, Any]] = [
     {"id": "trend-01", "family": "trend", "intent": "统计2026年每月的成交数变化趋势"},
     {"id": "composite-01", "family": "composite", "intent": "去重，然后提取出面积小于50或大于1000的数据，最后分析成交价的趋势"},
     {"id": "composite-02", "family": "composite", "intent": "去重，然后提取出面积小于50或大于1000的数据，最后按结束时间，每一年按季度分析每个季度的平均成交单价的趋势，成交单价 = （成交价/面积）"},
+    # ---- 组合原语覆盖：join / outlier / mask / bin / quality / correlation ----
+    # offline_only：这些场景补齐算子族覆盖，但部分字段（品类/手机号/分行/逾期金额）
+    # 不在 lots.csv 列集合里。真实评测脚本按 offline_only 过滤，避免用错误列判分；
+    # 它们只在 tests 下做 Schema 结构断言。
+    {"id": "join-01", "family": "count_group", "offline_only": True,
+     "ops": ["join", "count_rows"], "intent": "按品类分组统计订单条数，并关联商品维表"},
+    {"id": "outlier-01", "family": "aggregate", "offline_only": True,
+     "ops": ["outlier", "aggregate"], "intent": "剔除异常价格后按区县统计成交价均值"},
+    {"id": "mask-01", "family": "detail", "offline_only": True,
+     "ops": ["mask_pii"], "intent": "提取订单明细，手机号做部分脱敏"},
+    {"id": "bin-01", "family": "date_filter", "offline_only": True,
+     "ops": ["bin", "count_rows"], "intent": "按成交价分箱，统计各区间的条数"},
+    {"id": "quality-01", "family": "proportion", "offline_only": True,
+     "ops": ["pct"], "intent": "统计成交价为空的占比，评估数据质量"},
+    {"id": "correlation-01", "family": "aggregate", "offline_only": True,
+     "ops": ["corr"], "intent": "按区县统计成交价与面积的相关系数"},
+    # ---- 规模变体：至少两种行业；离线只断言 Schema 结构，不调用模型 ----
+    {"id": "scale-ecom-01", "family": "count_group", "offline_only": True,
+     "ops": ["count_rows"], "industry": "电商", "scale": 10,
+     "intent": "在100行的电商订单表上统计每个品类的订单条数"},
+    {"id": "scale-fin-01", "family": "aggregate", "offline_only": True,
+     "ops": ["aggregate"], "industry": "金融", "scale": 10,
+     "intent": "在100行的授信表上按分行统计逾期金额之和"},
 ]
 
 __all__ = ["SCENARIOS", "COLUMNS", "SOURCE", "ALIASES"]

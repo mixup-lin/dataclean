@@ -101,10 +101,12 @@ def describe_provider(provider: LLMProvider) -> ProviderInfo:
 # ============================================================
 # 通用工具：LLM 输出 JSON 解析修复
 # ============================================================
-def _strip_json_noise(raw: str) -> str:
+def _strip_json_noise(raw: str, flags: Optional[Dict[str, Any]] = None) -> str:
     """清理模型常见的 JSON 噪声：注释、尾逗号、弯引号、零宽字符、截断括号。
 
     用状态机跳过字符串内容，避免误改值里的 ``//`` 或 ``, }``。
+    ``flags`` 传入时，若发生过「补齐未闭合括号」会写入 ``bracket_repaired=True``；
+    上层据此强制回灌重试，避免把截断结果当成合法但不完整的 Schema。
     """
     text = raw.replace("\ufeff", "")
     text = re.sub(r"[\u200b-\u200f\ufeff]", "", text)
@@ -193,15 +195,21 @@ def _strip_json_noise(raw: str) -> str:
             stack.pop()
     if stack and not in_string:
         repaired += "".join("}" if c == "{" else "]" for c in reversed(stack))
+        if flags is not None:
+            flags["bracket_repaired"] = True
     return repaired
 
 
-def parse_json_response(text: str) -> Any:
+def parse_json_response(text: str, repair_flags: Optional[Dict[str, Any]] = None) -> Any:
     """从 LLM 响应中提取 JSON，兼容代码围栏、解释文字与常见格式噪声。
 
     依次尝试：原样解析 → 截取 JSON 主体 → 清洗注释/尾逗号/弯引号/截断括号
     → ``ast.literal_eval``（单引号 Python 字典）。全部失败时抛
     LLMError(kind="parse")，由上层决定回灌重试或报错。
+
+    ``repair_flags`` 传入时，若最终采用的候选发生过「补齐未闭合括号」，
+    会写入 ``bracket_repaired=True``：解析结果虽合法但可能不完整，调用方
+    （尤其是 Schema 生成）应据此强制重试，而不是直接采用。
     """
     if not isinstance(text, str) or not text.strip():
         raise LLMError("LLM 返回空响应", "parse")
@@ -213,6 +221,8 @@ def parse_json_response(text: str) -> Any:
         raw = raw.rsplit("```", 1)[0]
 
     candidates: List[str] = [raw]
+    # 与 candidates 一一对应：该候选是否经过「补齐未闭合括号」。
+    repaired: List[bool] = [False]
     starts = [p for p in (raw.find("{"), raw.find("[")) if p >= 0]
     if starts:
         start = min(starts)
@@ -220,22 +230,46 @@ def parse_json_response(text: str) -> Any:
         end = raw.rfind(closing)
         if end > start:
             candidates.append(raw[start : end + 1])
+            repaired.append(False)
     for candidate in list(candidates):
-        cleaned = _strip_json_noise(candidate)
+        flags: Dict[str, Any] = {}
+        cleaned = _strip_json_noise(candidate, flags)
         if cleaned not in candidates:
             candidates.append(cleaned)
+            repaired.append(bool(flags.get("bracket_repaired")))
+
+    def _mark(index: int) -> None:
+        if repair_flags is not None and index < len(repaired) and repaired[index]:
+            repair_flags["bracket_repaired"] = True
 
     first_error: Optional[json.JSONDecodeError] = None
-    for candidate in candidates:
+    for index, candidate in enumerate(candidates):
         try:
-            return json.loads(candidate)
+            value = json.loads(candidate)
+            _mark(index)
+            return value
         except json.JSONDecodeError as exc:
             if first_error is None:
                 first_error = exc
-    for candidate in candidates:
+    for index, candidate in enumerate(candidates):
+        # 防止 LLM 输出的超长/深嵌套字面量触发 RecursionError；正常 JSON
+        # 已在上一轮 json.loads 成功返回，这里只兜住 Python 字面量形态。
+        if len(candidate) > 200_000:
+            continue
+        depth = 0
+        max_depth = 0
+        for ch in candidate:
+            if ch in "[{(":
+                depth += 1
+                max_depth = max(max_depth, depth)
+            elif ch in "]})":
+                depth -= 1
+        if max_depth > 64:
+            continue
         try:
             value = ast.literal_eval(candidate)
             if isinstance(value, (dict, list)):
+                _mark(index)
                 return value
         except (ValueError, SyntaxError):
             continue
@@ -502,6 +536,15 @@ def get_provider(
         )
     except ValueError:
         retries = 2
+    # 边界钳制：配置错误不应让请求挂起数小时或无限重试耗尽额度。
+    clamped_tmo = min(300.0, max(1.0, tmo))
+    if clamped_tmo != tmo:
+        LOGGER.warning("LLM_TIMEOUT=%s 超出 1-300s，已钳制为 %s", tmo, clamped_tmo)
+        tmo = clamped_tmo
+    clamped_retries = min(5, max(0, retries))
+    if clamped_retries != retries:
+        LOGGER.warning("LLM_MAX_RETRIES=%s 超出 0-5，已钳制为 %s", retries, clamped_retries)
+        retries = clamped_retries
 
     if chosen == "mock":
         raise LLMError(

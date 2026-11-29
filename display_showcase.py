@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -253,7 +254,8 @@ def render_case_html(case: ShowcaseCase, goal: str) -> str:
         plan.blocks.append(dt.BlockSpec("chain", "算子链路", "本次样例实际执行的算子顺序",
                                         "chain"))
 
-    explanation = dt.plan_explanation(plan).replace("\n", "<br>")
+    # 说明文本可能包含外部 template/reason 注入的内容：先转义再换行。
+    explanation = dt.esc(dt.plan_explanation(plan)).replace("\n", "<br>")
     ctx_note = (
         f'<p class="conclusion">{dt.esc(case.narrative)}</p>'
         f'<details class="source-box" open><summary>展示计划说明（场景与目标）</summary>'
@@ -286,6 +288,9 @@ def render_case_html(case: ShowcaseCase, goal: str) -> str:
     }
     for key, value in values.items():
         template = template.replace("{{" + key + "}}", str(value))
+    leftover = re.findall(r"\{\{\s*([A-Z_][A-Z0-9_]*)\s*\}\}", template)
+    if leftover:
+        raise ValueError(f"展示模板存在未替换占位符：{sorted(set(leftover))}")
     return template
 
 
@@ -345,6 +350,9 @@ def render_index_html(cases: List[ShowcaseCase]) -> str:
     }
     for key, value in values.items():
         template = template.replace("{{" + key + "}}", str(value))
+    leftover = re.findall(r"\{\{\s*([A-Z_][A-Z0-9_]*)\s*\}\}", template)
+    if leftover:
+        raise ValueError(f"展示模板存在未替换占位符：{sorted(set(leftover))}")
     return template
 
 

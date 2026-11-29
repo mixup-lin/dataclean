@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
 from pathlib import Path
 
@@ -20,10 +19,8 @@ import pandas as pd
 import pytest
 
 from rule_executor import execute_rule
+from tests.harness_common import SCI_RE as _SCI, has_number
 from tests.provider_fixture import make_rule
-
-# 科学计数法检测（与既有测试口径一致）
-_SCI = re.compile(r"(?<![\w\"-])-?\d+(?:\.\d+)?e[+-]\d+", re.I)
 
 
 # ------------------------------------------------------------
@@ -85,7 +82,8 @@ def _write_source(fmt: str, path: Path, df: pd.DataFrame) -> dict:
             df.to_sql("lots", conn, index=False, if_exists="replace")
         return {
             "path": str(path), "format": "sqlite",
-            "sqlite_query": "SELECT * FROM lots WHERE 市 IN ('福州','厦门')",
+            # 真正带 WHERE 的筛选查询：只暴露福州 10 行，厦门 6 行不可见。
+            "sqlite_query": "SELECT * FROM lots WHERE 市 = '福州'",
         }
     raise AssertionError(f"未知格式 {fmt}")
 
@@ -119,16 +117,21 @@ def _assert_common(summary: dict, tmp_path: Path, *, report: bool = True):
 @pytest.mark.parametrize("fmt", SOURCE_FORMATS)
 def test_source_format_full_pipeline(fmt, tmp_path):
     src = _write_source(fmt, tmp_path / f"data.{fmt}", _sales_frame())
+    # SQLite 格式已由只读查询完成城市筛选，这里不再叠加同义 filter，
+    # 于是结果分组数能直接证明 WHERE 真的生效（否则会出现 D/E 组）。
+    steps: list = []
+    if fmt != "sqlite":
+        steps.append({"op": "filter", "column": "市", "operator": "eq", "value": "福州"})
+    steps += [
+        {"op": "count_rows", "by": "小区", "alias": "条数"},
+        {"op": "sort", "by": "条数", "ascending": False},
+    ]
     rule = make_rule(
         intent="筛选福州，按小区统计条数",
         source_path=src["path"],
         source=src,
         options={"fill_missing": "median", "outlier_method": "none"},
-        steps=[
-            {"op": "filter", "column": "市", "operator": "eq", "value": "福州"},
-            {"op": "count_rows", "by": "小区", "alias": "条数"},
-            {"op": "sort", "by": "条数", "ascending": False},
-        ],
+        steps=steps,
         output={"formats": ["csv", "json"], "report": True},
     )
     summary = execute_rule(rule, base_output=str(tmp_path))
@@ -138,6 +141,9 @@ def test_source_format_full_pipeline(fmt, tmp_path):
     back = pd.read_csv(tmp_path / summary["run_id"] / "result.csv", encoding="utf-8-sig")
     assert list(back.columns) == ["小区", "条数"]
     assert int(back["条数"].sum()) == 10  # 福州 10 行全部计入
+    if fmt == "sqlite":
+        assert "WHERE" in src["sqlite_query"].upper()
+        assert set(back["小区"]) == {"A", "B", "C"}, back.to_dict("records")
 
 
 # ============================================================
@@ -191,24 +197,24 @@ def _scenario_cases():
     cases.append(("透视表", [
         {"op": "pivot", "index": "分组", "columns": "市",
          "values": "数值", "aggfunc": "sum"},
-    ], None, lambda s: None))
+    ], None, _check_pivot)),
 
     # --- 去重（全表计数用 pct overall 形态，count_rows 契约要求 by） ---
     cases.append(("去重", [
         {"op": "dedupe", "subset": ["市"], "keep": "first"},
-    ], None, lambda s: None))
+    ], None, _check_dedupe)),
 
     # --- 排序 + 截取 ---
     cases.append(("排序截取", [
         {"op": "sort", "by": "数值", "ascending": False},
         {"op": "head", "n": 5},
-    ], None, lambda s: None))
+    ], None, _check_sorted_head)),
 
     # --- 质量断言 ---
     cases.append(("质量断言", [
         {"op": "assert", "checks": [
             {"column": "数值", "operator": "gte", "value": 0}], "action": "flag"},
-    ], None, lambda s: None))
+    ], None, _check_assert_step)),
 
     # --- PII 脱敏 ---
     cases.append(("脱敏", [
@@ -219,20 +225,79 @@ def _scenario_cases():
     cases.append(("清洗增强", [
         {"op": "convert_unit", "columns": ["金额"], "kind": "money"},
         {"op": "text_normalize", "columns": ["文本"]},
-    ], None, lambda s: None))
+    ], None, _check_clean_columns)),
 
     # --- 分箱 + 异常值 ---
     cases.append(("分箱与异常", [
         {"op": "bin", "column": "数值", "bins": 3, "method": "width"},
         {"op": "outlier", "column": "数值", "method": "iqr", "action": "flag"},
-    ], None, lambda s: None))
+    ], None, _check_binned)),
 
     # --- 相关分析 ---
     cases.append(("相关性", [
         {"op": "corr", "columns": ["数值", "数值2"]},
-    ], None, lambda s: None))
+    ], None, _check_corr)),
 
     return cases
+
+
+def _result_frame(summary) -> pd.DataFrame:
+    return pd.read_csv(summary["result_csv"], encoding="utf-8-sig")
+
+
+def _check_basic_nonempty(summary) -> None:
+    frame = _result_frame(summary)
+    assert len(frame) > 0
+    assert len(frame.columns) > 0
+
+
+def _check_pivot(summary) -> None:
+    frame = _result_frame(summary)
+    assert "分组" in frame.columns, frame.columns.tolist()
+    assert len(frame.columns) >= 2 and len(frame) > 0
+    # 透视结果按行汇总应等于原始数值总和（每组的各城市列相加）
+    numeric = frame.select_dtypes(include="number")
+    assert not numeric.empty and float(numeric.sum().sum()) > 0
+
+
+def _check_dedupe(summary) -> None:
+    frame = _result_frame(summary)
+    assert len(frame) > 0
+    assert frame["市"].is_unique, frame["市"].tolist()
+
+
+def _check_sorted_head(summary) -> None:
+    frame = _result_frame(summary)
+    assert 0 < len(frame) <= 5
+    values = frame["数值"].tolist()
+    assert values == sorted(values, reverse=True), values
+
+
+def _check_assert_step(summary) -> None:
+    assert any(
+        log.get("op") == "assert" and log.get("status") == "ok"
+        for log in summary["step_logs"]
+    ), summary["step_logs"]
+
+
+def _check_clean_columns(summary) -> None:
+    frame = _result_frame(summary)
+    assert {"金额", "文本"} <= set(frame.columns), frame.columns.tolist()
+    assert len(frame) > 0
+
+
+def _check_binned(summary) -> None:
+    frame = _result_frame(summary)
+    assert any(c != "数值" and "数值" in str(c) for c in frame.columns), frame.columns.tolist()
+    assert len(frame) > 0
+
+
+def _check_corr(summary) -> None:
+    frame = _result_frame(summary)
+    assert len(frame) > 0 and len(frame.columns) >= 2
+    numeric = frame.select_dtypes(include="number")
+    assert not numeric.empty
+    assert numeric.abs().max().max() <= 1.01
 
 
 def _check_rate(summary, *, alias, hit, miss):
@@ -240,8 +305,10 @@ def _check_rate(summary, *, alias, hit, miss):
     total = hit + miss
     assert f"{alias}" in back.columns or "总数" in back.columns, list(back.columns)
     # 命中/未命中两类条数一定出现在结果里
-    vals = set(back.iloc[0].astype(str)) if len(back) else set()
-    assert any(str(hit) in v or str(miss) in v for v in vals), back.to_dict("records")
+    vals = list(back.iloc[0]) if len(back) else []
+    # 精确数值断言：str(7) in "17" / "1700" 的假阳性不再成立。
+    assert any(has_number(v, float(hit)) or has_number(v, float(miss)) for v in vals), \
+        back.to_dict("records")
     task = summary["task"]
     assert task["task_type"] == "proportion"
 
@@ -369,8 +436,9 @@ def test_empty_source_full_pipeline(fmt, tmp_path):
 # 6. 单步失败必须可见（不掩盖）
 # ============================================================
 def test_failed_step_surfaces_warning(tmp_path, monkeypatch):
-    """执行期单步失败必须可见，且不影响后续步骤。"""
+    """执行期可恢复错误（缺列）降级为 skipped 且告警，后续步骤仍继续。"""
     import rule_executor as rex
+    from ops.errors import RecoverableStepError
 
     src = _write_source("csv", tmp_path / "data.csv", _sales_frame())
     rule = make_rule(
@@ -384,12 +452,12 @@ def test_failed_step_surfaces_warning(tmp_path, monkeypatch):
     )
     real_apply = rex.apply_step
 
-    def flaky(df, step, frames=None, context=None):
+    def missing_column(df, step, frames=None, context=None):
         if step.get("op") == "sort":
-            raise RuntimeError("模拟排序步骤运行时失败")
+            raise RecoverableStepError(["列不存在：数值"])
         return real_apply(df, step, frames, context)
 
-    monkeypatch.setattr(rex, "apply_step", flaky)
+    monkeypatch.setattr(rex, "apply_step", missing_column)
     summary = execute_rule(rule, base_output=str(tmp_path))
     skipped = [s for s in summary["step_logs"] if s["status"] == "skipped"]
     assert skipped and skipped[0]["op"] == "sort"
@@ -398,6 +466,26 @@ def test_failed_step_surfaces_warning(tmp_path, monkeypatch):
     # 后续步骤仍执行，流程不中断
     assert any(s["op"] == "count_rows" and s["status"] == "ok"
                for s in summary["step_logs"])
+
+
+def test_non_recoverable_step_error_hard_fails(tmp_path, monkeypatch):
+    """D5：算子运行时异常必须硬失败，不产出缺口径的成功产物。"""
+    import rule_executor as rex
+
+    src = _write_source("csv", tmp_path / "data.csv", _sales_frame())
+    rule = make_rule(
+        source_path=src["path"],
+        steps=[{"op": "sort", "by": "数值", "ascending": False}],
+        options={"fill_missing": "median", "outlier_method": "none"},
+        output={"formats": ["csv"], "report": False},
+    )
+
+    def broken(df, step, frames=None, context=None):
+        raise RuntimeError("模拟排序步骤运行时失败")
+
+    monkeypatch.setattr(rex, "apply_step", broken)
+    with pytest.raises(RuntimeError, match="模拟排序步骤运行时失败"):
+        execute_rule(rule, base_output=str(tmp_path))
 
 
 def test_reconcile_drops_bad_column_with_warning(tmp_path):
@@ -419,7 +507,7 @@ def test_reconcile_drops_bad_column_with_warning(tmp_path):
 
 
 # ============================================================
-# 7. 比率：5 种错误规则形态在同一数据源上收敛
+# 7. 比率：3 种错误规则形态在同一数据源上收敛
 # ============================================================
 def test_bad_rate_shapes_converge(tmp_path):
     src = _write_source("csv", tmp_path / "data.csv", _sales_frame())
@@ -458,10 +546,20 @@ def test_bad_rate_shapes_converge(tmp_path):
             steps=steps,
             output={"formats": ["csv"], "report": False},
         )
+        if i == 1:
+            # pct 追加在 rate 之后，判据列已被汇总结果替换；分析类算子
+            # 缺列必须硬失败，不能再静默跳过并产出"成功"结果。
+            from ops.errors import RuleValidationError
+
+            with pytest.raises(RuleValidationError):
+                execute_rule(rule, base_output=str(tmp_path / f"bad{i}"))
+            rates.append(("hard_failed", []))
+            continue
         summary = execute_rule(rule, base_output=str(tmp_path))
         back = pd.read_csv(Path(summary["result_csv"]), encoding="utf-8-sig")
-        # 每条规则都应仍产出可执行结果（可能被编译归一）
-        assert len(back) >= 0
+        # 每条规则都应仍产出非空可执行结果（可能被编译归一）。
+        assert len(back) > 0, f"形态 {i} 未产出结果行"
+        assert list(back.columns), f"形态 {i} 结果缺少列"
         rates.append((summary["task"]["task_type"], list(back.columns)))
     # 至少一种形态必须被归一为 proportion（编译兜底生效）
     assert any(t == "proportion" for t, _ in rates), rates

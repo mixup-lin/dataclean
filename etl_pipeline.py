@@ -148,8 +148,13 @@ def _quote_sqlite_identifier(name: str) -> str:
 
 @contextmanager
 def sqlite_readonly_connection(path: str):
-    """只读 SQLite 连接：即使配置了写语句，也无法改动数据库文件。"""
-    conn = sqlite3.connect(str(path))
+    """只读 SQLite 连接：用 ``mode=ro`` URI 打开，写操作在连接层即失败。
+
+    仅设置 ``PRAGMA query_only`` 不够：同一连接上的 SQL 可以再次关闭它，
+    也可以用 ATTACH 打开其他数据库。这里改为 SQLite 原生只读模式。
+    """
+    uri = Path(path).resolve().as_uri() + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
     try:
         conn.execute("PRAGMA query_only = ON")
         yield conn
@@ -157,10 +162,39 @@ def sqlite_readonly_connection(path: str):
         conn.close()
 
 
+_SQLITE_READONLY_START = re.compile(r"^(?:SELECT|WITH)\b", re.IGNORECASE)
+_SQLITE_FORBIDDEN = re.compile(
+    r"\b(?:PRAGMA|ATTACH|DETACH|INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|REPLACE|"
+    r"VACUUM|REINDEX|ANALYZE|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|TRIGGER|INDEX|VIEW|TABLE)\b",
+    re.IGNORECASE,
+)
+
+
+def validate_sqlite_query(query: Optional[str]) -> str:
+    """校验自定义 SQL：只允许单条只读 SELECT / WITH 查询。"""
+    if query is None:
+        return ""
+    sql = str(query).strip()
+    if not sql:
+        return ""
+    core = sql.rstrip(";").strip()
+    if ";" in core:
+        raise ValueError("SQLite 自定义 SQL 仅允许单条语句")
+    if not _SQLITE_READONLY_START.match(core):
+        raise ValueError(
+            "SQLite 自定义 SQL 被拒绝（readonly）：仅允许 SELECT / WITH 查询"
+        )
+    if _SQLITE_FORBIDDEN.search(core):
+        raise ValueError(
+            "SQLite 自定义 SQL 被拒绝（readonly）：包含写操作或 PRAGMA / ATTACH"
+        )
+    return core
+
+
 def sqlite_select_sql(config: "PipelineConfig", limit: Optional[int] = None) -> str:
-    """统一构造读取 SQL；自定义 query 优先，表名按标识符安全转义。"""
+    """统一构造读取 SQL；自定义 query 先过只读白名单，表名按标识符转义。"""
     if config.sqlite_query and str(config.sqlite_query).strip():
-        return str(config.sqlite_query).strip()
+        return validate_sqlite_query(config.sqlite_query)
     sql = f"SELECT * FROM {_quote_sqlite_identifier(config.sqlite_table)}"
     if limit is not None:
         sql += f" LIMIT {int(limit)}"
@@ -378,24 +412,31 @@ def _auto_convert_types(
 ) -> Tuple[pd.DataFrame, Dict[str, str]]:
     converted: Dict[str, str] = {}
     for col in df.columns:
-        if df[col].dtype != object:
+        dtype = df[col].dtype
+        # pandas 2.x 读出的字符串列是 object，pandas 3.x 是 StringDtype；
+        # 两者都要参与推断，否则新版下自动转换整体失效。
+        is_text = dtype == object or pd.api.types.is_string_dtype(dtype)
+        if not is_text or pd.api.types.is_datetime64_any_dtype(dtype):
             continue
         if df[col].dropna().empty:
             continue
-        # 优先尝试日期
-        try:
-            parsed = pd.to_datetime(df[col], errors="raise")
-            df[col] = parsed
-            converted[col] = "datetime"
-            continue
-        except (ValueError, TypeError, pd.errors.OutOfBoundsDatetime):
-            pass
-        # 再尝试数值
+        values = df[col].dropna().astype(str)
+        # 数值优先：4 位纯数字编码列（邮编 / 楼栋号 / ID）不能被当成日期
         try:
             parsed = pd.to_numeric(df[col], errors="raise")
             df[col] = parsed
             converted[col] = "numeric"
+            continue
         except (ValueError, TypeError):
+            pass
+        # 只有出现日期分隔符才尝试日期，进一步避免无分隔符的数字串被误判
+        if not values.str.contains(r"[-/年:]", regex=True).any():
+            continue
+        try:
+            parsed = pd.to_datetime(df[col], errors="raise")
+            df[col] = parsed
+            converted[col] = "datetime"
+        except (ValueError, TypeError, pd.errors.OutOfBoundsDatetime):
             pass
     return df, converted
 
@@ -511,7 +552,7 @@ def transform_data(df: pd.DataFrame, config: PipelineConfig) -> Dict[str, Any]:
 # ============================================================
 # 展示层格式化工具已从本模块抽到中性的 formatting.py，以便 ops 算子层复用，
 # 切断 ops.builtin → etl_pipeline 的反向依赖。此处重导出保持历史导入路径可用。
-from formatting import _esc, _fmt_num, _next_svg_id  # noqa: E402
+from formatting import _esc, _fmt_num, _next_svg_id, _svg_gauge  # noqa: E402
 
 
 def _trunc(s: Any, n: int = 14) -> str:
@@ -706,29 +747,6 @@ def _svg_heatmap(corr: pd.DataFrame, title: str, width: int = 500, height: int =
 # ============================================================
 def _section(title: str, table_html: str) -> str:
     return f'<section class="card"><h2>{_esc(title)}</h2>{table_html}</section>'
-
-
-def _svg_gauge(score: int) -> str:
-    """渲染环形质量评分仪表盘（纯 SVG，无依赖）。"""
-    score = max(0, min(100, int(score)))
-    r = 34
-    cx = cy = 42
-    circ = 2 * 3.141592653589793 * r
-    dash = circ * score / 100
-    color = "#16a34a" if score >= 85 else "#f59e0b" if score >= 70 else "#ef4444"
-    grade = "优" if score >= 85 else "良" if score >= 70 else "待改善"
-    return (
-        f'<svg width="84" height="84" viewBox="0 0 84 84" role="img" '
-        f'aria-label="数据质量评分 {score}">'
-        f'<circle cx="{cx}" cy="{cy}" r="{r}" fill="none" stroke="#e5e7eb" stroke-width="9"/>'
-        f'<circle cx="{cx}" cy="{cy}" r="{r}" fill="none" stroke="{color}" stroke-width="9" '
-        f'stroke-linecap="round" stroke-dasharray="{dash:.1f} {circ:.1f}" '
-        f'transform="rotate(-90 {cx} {cy})"/>'
-        f'<text x="42" y="40" font-size="21" font-weight="700" text-anchor="middle" '
-        f'fill="{color}">{score}</text>'
-        f'<text x="42" y="56" font-size="9" text-anchor="middle" fill="#64748b">{grade}</text>'
-        f"</svg>"
-    )
 
 
 def _detect_scenario(df: pd.DataFrame, config: PipelineConfig):
@@ -1420,6 +1438,18 @@ def _cmd_extract(argv: List[str]) -> int:
     return 0
 
 
+def _local_host(value: str) -> str:
+    """argparse 类型：Web 工作台只允许绑定本地回环地址。"""
+    import argparse as _ap
+
+    if value.strip().lower() not in {"127.0.0.1", "localhost", "::1"}:
+        raise _ap.ArgumentTypeError(
+            "仅允许 127.0.0.1 / localhost / ::1；"
+            "0.0.0.0 等非本地地址会无鉴权暴露数据与 LLM 额度"
+        )
+    return value
+
+
 def _cmd_web(argv: List[str]) -> int:
     """启动本地在线查看服务。"""
     import argparse as _ap
@@ -1427,7 +1457,8 @@ def _cmd_web(argv: List[str]) -> int:
     p = _ap.ArgumentParser(
         prog="etl_pipeline.py web", description="启动本地 Web 工作台"
     )
-    p.add_argument("--host", default="127.0.0.1", help="绑定地址")
+    p.add_argument("--host", default="127.0.0.1", type=_local_host,
+                   help="绑定地址（仅本地回环地址）")
     p.add_argument("--port", type=int, default=8765, help="端口")
     p.add_argument("-o", "--output", default="./output", help="产物根目录")
     p.add_argument("--log-level", default="INFO",

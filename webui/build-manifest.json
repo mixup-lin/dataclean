@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "algorithm": "sha256",
+  "sources": {
+    "webui/entry.js": "af650e2178748e761484f4acaeb16f5d8f43c6a0a04e2b73868a79dc678cbff2",
+    "webui/package.json": "058fa4d91e362ff76d69fcfc0a0e81f82e554ef0d6ac1db0102e70becc6a7c27",
+    "webui/package-lock.json": "6b20ae87a6d91f532b17731e8a3f27281b009a7f892e216e43038552fb5906f9"
+  },
+  "outputs": {
+    "static/vendor/naive-vue.js": "5fd4a1d529d77fb99ac504645337e80a42742f48f894e93d898d8fc082fd413c"
+  }
+}

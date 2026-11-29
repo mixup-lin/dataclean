@@ -3,25 +3,27 @@
 
 按 tests/scenario_combinations.py 的场景逐条走真实前端接口，输出
 output/scenario_matrix_report.md，包含每步证据、错误、根因与改进方案。
+
+重要：模型应答为测试侧**脚本化响应，非真实 LLM**——FixtureProvider 用
+``wrong_rule()`` 对 9 个场景返回同一条故意不完整的规则，验证的是编译器 /
+生成器对描述的收敛能力，不代表任何在线模型的实测表现。真实模型基线只引用
+``measure_prompt_accuracy.py`` / ``evaluate_schema_accuracy.py`` 的报告。
 """
 from __future__ import annotations
 
-import html
 import json
-import re
 from pathlib import Path
 from typing import Any, Dict, List
 
 import pandas as pd
 
-import rules
 import webapp
+from tests.harness_common import (
+    extract_rule_json, md_cell, provider_context, remove_own_artifacts,
+)
 from tests.provider_fixture import FixtureProvider
 from tests.scenario_combinations import SCENARIOS, make_frame, wrong_rule
 
-_RULE_AREA = re.compile(
-    r'<textarea class="code" name="rule_json" rows="16"[^>]*>(.*?)</textarea>', re.S
-)
 REPORT = Path("output/scenario_matrix_report.md")
 
 
@@ -32,25 +34,22 @@ def _run(scenario: Dict[str, Any], base: Path) -> Dict[str, Any]:
     make_frame().to_csv(path, index=False, encoding="utf-8-sig")
     state = webapp.AppState(str(work / "out"))
 
-    original = rules.get_provider
-    rules.get_provider = lambda: FixtureProvider(rule=wrong_rule(str(path), scenario["intent"]))
-    try:
+    provider = FixtureProvider(rule=wrong_rule(str(path), scenario["intent"]))
+    with provider_context(provider):
         plan = webapp.handle_request("POST", "/plan", {}, {
             "intent": [scenario["intent"]], "source_path": [str(path)],
             "source_format": ["csv"], "formats": ["csv"], "report": ["1"],
             "generation_path": ["legacy"],
         }, state)
-    finally:
-        rules.get_provider = original
     record: Dict[str, Any] = {"plan_status": plan.status}
     if plan.status != 200:
         record["error"] = plan.body[:500]
         return record
-    match = _RULE_AREA.search(plan.body)
-    if not match:
-        record["error"] = "plan 页面未返回规则 JSON"
+    try:
+        rule = extract_rule_json(plan.body)
+    except AssertionError as exc:
+        record["error"] = str(exc)
         return record
-    rule = json.loads(html.unescape(match.group(1)))
     record["rule"] = rule
 
     execute = webapp.handle_request("POST", "/execute", {}, {
@@ -70,6 +69,25 @@ def _run(scenario: Dict[str, Any], base: Path) -> Dict[str, Any]:
     page = webapp.handle_request("GET", f"/result/{run_id}", {}, {}, state)
     record["result_page_status"] = page.status
     return record
+
+
+def _expected_price_stats() -> Dict[str, Dict[str, float]]:
+    """独立手算：去重 → 边界面积筛选 → 去空日期 → 成对 notna 后，按期次算两种均价。
+
+    比值型均价要求分子/分母成对非空，因此 M02（价格空）必须剔除；
+    这与规则里的 ``filter(notna 成交价 and notna 面积)`` 语义一致。
+    """
+    frame = make_frame().drop_duplicates("标的号")
+    frame = frame[(frame["面积(㎡)"] < 50) | (frame["面积(㎡)"] > 1000)]
+    frame = frame.dropna(subset=["结束时间", "成交价(元)", "面积(㎡)"])
+    stamps = pd.to_datetime(frame["结束时间"], errors="coerce")
+    frame = frame.assign(_period=[f"{t.year}Q{t.quarter:02d}" for t in stamps])
+    weighted: Dict[str, float] = {}
+    row_mean: Dict[str, float] = {}
+    for period, group in frame.groupby("_period"):
+        weighted[period] = float(group["成交价(元)"].sum() / group["面积(㎡)"].sum())
+        row_mean[period] = float((group["成交价(元)"] / group["面积(㎡)"]).mean())
+    return {"weighted": weighted, "row_mean": row_mean}
 
 
 def _check(scenario: Dict[str, Any], record: Dict[str, Any]) -> List[str]:
@@ -111,11 +129,34 @@ def _check(scenario: Dict[str, Any], record: Dict[str, Any]) -> List[str]:
             problems.append(f"缺少期次 {sorted(missing)}，实际 {sorted(actual)}")
     if expect.get("weighted_not_equal_row_mean"):
         frame = record["result"]
-        if "成交单价" in frame and "成交单价·逐条均值" in frame:
+        if "成交单价" not in frame or "成交单价·逐条均值" not in frame:
+            problems.append("未同时输出总价/总面积均价与逐条均值，无法核对口径")
+        elif not time_col or time_col not in frame:
+            problems.append(f"结果缺少时间桶列 {time_col}，无法按期次核对均价")
+        else:
+            stats = _expected_price_stats()
+            actual = {
+                str(row[time_col]): (row["成交单价"], row["成交单价·逐条均值"])
+                for _, row in frame.iterrows()
+            }
+            missing = set(stats["weighted"]) - set(actual)
+            if missing:
+                problems.append(f"缺少期次 {sorted(missing)}，无法核对均价")
+            for period, expected_price in stats["weighted"].items():
+                if period not in actual:
+                    continue
+                weighted_value, mean_value = actual[period]
+                if not pd.notna(weighted_value) or abs(float(weighted_value) - expected_price) > 1e-6:
+                    problems.append(
+                        f"{period} Σ分子/Σ分母均价期望 {expected_price:.6f}，实际 {weighted_value}"
+                    )
+                expected_mean = stats["row_mean"][period]
+                if not pd.notna(mean_value) or abs(float(mean_value) - expected_mean) > 1e-6:
+                    problems.append(
+                        f"{period} 逐条均值期望 {expected_mean:.6f}，实际 {mean_value}"
+                    )
             if frame["成交单价"].equals(frame["成交单价·逐条均值"]):
                 problems.append("季度均价等于逐条均值，Σ分子/Σ分母口径未生效")
-        else:
-            problems.append("未同时输出总价/总面积均价与逐条均值，无法核对口径")
     if expect.get("outlier_step"):
         if "outlier" not in ops:
             problems.append("要求剔除异常价格但步骤里没有 outlier")
@@ -132,11 +173,36 @@ def _check(scenario: Dict[str, Any], record: Dict[str, Any]) -> List[str]:
             if not q2.empty and float(q2["成交单价"].iloc[0]) > 100000:
                 problems.append("已要求剔除异常价格，但 2026Q02 均价仍被异常值拉高")
     if expect.get("excluded_area"):
+        # 用场景声明的阈值独立推导期望，不再硬编码 10。
+        low, high = expect["excluded_area"]
+        source = make_frame().drop_duplicates("标的号")
+        area = source["面积(㎡)"]
+        expected_total = int(
+            source[(area < low) | (area > high)].dropna(subset=["结束时间"]).shape[0]
+        )
         frame = record["result"]
-        if "条数" in frame and time_col in frame:
+        if "条数" not in frame or not time_col or time_col not in frame:
+            problems.append("边界面积场景结果缺少 条数 / 时间桶列")
+        else:
             total = int(frame["条数"].sum())
-            if total != 10:
-                problems.append(f"边界面积/缺失/重复处理后应为 10 条，实际 {total}")
+            if total != expected_total:
+                problems.append(
+                    f"边界面积/缺失/重复处理后应为 {expected_total} 条，实际 {total}"
+                )
+        area_conditions = [
+            condition
+            for step in steps if step.get("op") == "filter"
+            for condition in (step.get("conditions") or [])
+            if condition.get("column") == "面积(㎡)"
+        ]
+        operators = {c.get("operator") for c in area_conditions}
+        thresholds = {c.get("value") for c in area_conditions}
+        if not {"lt", "gt"} <= operators:
+            problems.append(f"面积筛选必须是严格 lt/gt，实际算子 {sorted(map(str, operators))}")
+        if not set(expect["excluded_area"]) <= thresholds:
+            problems.append(
+                f"面积阈值未使用期望值 {expect['excluded_area']}，实际 {sorted(thresholds)}"
+            )
     if record["summary"]["task"]["task_type"] == "detail" and any(
         op in ops for op in ("aggregate", "count_rows", "rate", "pct")
     ):
@@ -152,14 +218,15 @@ def _check(scenario: Dict[str, Any], record: Dict[str, Any]) -> List[str]:
 def _fmt_table(frame: pd.DataFrame, limit: int = 6) -> str:
     head = frame.head(limit)
     cols = list(head.columns)
-    lines = ["| " + " | ".join(str(c) for c in cols) + " |",
+    lines = ["| " + " | ".join(md_cell(c) for c in cols) + " |",
              "| " + " | ".join("---" for _ in cols) + " |"]
     for _, row in head.iterrows():
-        lines.append("| " + " | ".join(str(row[c])[:40] for c in cols) + " |")
+        lines.append("| " + " | ".join(md_cell(row[c], 40) for c in cols) + " |")
     return "\n".join(lines)
 
 
 def main() -> int:
+    remove_own_artifacts([REPORT])
     base = Path("output/scenario_matrix")
     base.mkdir(parents=True, exist_ok=True)
     records: List[Dict[str, Any]] = []
@@ -173,6 +240,12 @@ def main() -> int:
     passed = sum(1 for r in records if not r["problems"])
     lines = [
         "# 组合场景端到端验证报告",
+        "",
+        "> **脚本化响应／非真实 LLM**：Provider 为测试侧 FixtureProvider，"
+        "9 个场景共用 `wrong_rule()` 返回的同一条故意不完整的规则；"
+        "本报告度量的是编译器/生成器对描述的收敛能力，**不是在线模型正确率**。"
+        "真实 LLM 基线只引用 `output/prompt_quality_report.json` / "
+        "`output/schema_accuracy_report.md`。",
         "",
         f"执行链路：自然语言描述 → `POST /plan` → 规则 JSON → `POST /execute` → "
         f"`GET /result/<run_id>`。共 {len(records)} 个场景，通过 {passed} 个。",

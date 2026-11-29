@@ -14,6 +14,7 @@ from ops.constants import (
     RESAMPLE_FUNCS, ROLLING_FUNCS, as_list,
     normalize_freq_alias as normalize_freq,
 )
+from ops.datetime_utils import to_datetime_series
 from ops.errors import RuleValidationError
 from ops.primitives import as_cols, finite
 from ops.registry import OpSpec, ParamSpec, register_op
@@ -27,16 +28,9 @@ def _to_datetime(series: pd.Series, formats: List[str]) -> pd.Series:
     if formats:
         rest = combined.isna()
         if rest.any():
-            try:
-                fallback = pd.to_datetime(series[rest], format="mixed", errors="coerce")
-            except (TypeError, ValueError):
-                fallback = pd.to_datetime(series[rest], errors="coerce")
-            combined.loc[rest] = fallback
+            combined.loc[rest] = to_datetime_series(series[rest])
     else:
-        try:
-            combined = pd.to_datetime(series, format="mixed", errors="coerce")
-        except (TypeError, ValueError):
-            combined = pd.to_datetime(series, errors="coerce")
+        combined = to_datetime_series(series)
     return combined
 
 
@@ -97,10 +91,7 @@ def apply_resample(
     time_col = str(step.get("column") or step.get("time_column") or "")
     if time_col not in df.columns:
         raise RuleValidationError([f"resample 时间列不存在：{time_col}"])
-    try:
-        index = pd.to_datetime(df[time_col], format="mixed", errors="coerce")
-    except (TypeError, ValueError):
-        index = pd.to_datetime(df[time_col], errors="coerce")
+    index = to_datetime_series(df[time_col])
     valid = index.notna()
     if not valid.any():
         raise RuleValidationError(["resample 时间列无可解析日期"])

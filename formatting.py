@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import html as _html
+import threading
 from typing import Any
 
 import numpy as np
@@ -48,19 +49,49 @@ def fmt_num(x: Any) -> str:
 _esc = esc
 _fmt_num = fmt_num
 
-# 为同文档内多个 SVG 生成唯一渐变 id，避免样式串扰
+# 为同文档内多个 SVG 生成唯一渐变 id，避免样式串扰。
+# 后台任务可能并发渲染图表，计数必须加锁（保留列表形态以兼容历史引用）。
 _SVG_UID = [0]
+_SVG_UID_LOCK = threading.Lock()
 
 
 def next_svg_id(prefix: str = "g") -> str:
-    _SVG_UID[0] += 1
-    return f"{prefix}{_SVG_UID[0]}"
+    with _SVG_UID_LOCK:
+        _SVG_UID[0] += 1
+        uid = _SVG_UID[0]
+    return f"{prefix}{uid}"
 
 
 _next_svg_id = next_svg_id
 
 
+def svg_gauge(score: int) -> str:
+    """渲染环形质量评分仪表盘（纯 SVG，无业务依赖）。"""
+    score = max(0, min(100, int(score)))
+    r = 34
+    cx = cy = 42
+    circ = 2 * 3.141592653589793 * r
+    dash = circ * score / 100
+    color = "#16a34a" if score >= 85 else "#f59e0b" if score >= 70 else "#ef4444"
+    grade = "优" if score >= 85 else "良" if score >= 70 else "待改善"
+    return (
+        f'<svg width="84" height="84" viewBox="0 0 84 84" role="img" '
+        f'aria-label="数据质量评分 {score}">'
+        f'<circle cx="{cx}" cy="{cy}" r="{r}" fill="none" stroke="#e5e7eb" stroke-width="9"/>'
+        f'<circle cx="{cx}" cy="{cy}" r="{r}" fill="none" stroke="{color}" stroke-width="9" '
+        f'stroke-linecap="round" stroke-dasharray="{dash:.1f} {circ:.1f}" '
+        f'transform="rotate(-90 {cx} {cy})"/>'
+        f'<text x="42" y="40" font-size="21" font-weight="700" text-anchor="middle" '
+        f'fill="{color}">{score}</text>'
+        f'<text x="42" y="56" font-size="9" text-anchor="middle" fill="#64748b">{grade}</text>'
+        f"</svg>"
+    )
+
+
+_svg_gauge = svg_gauge
+
+
 __all__ = [
-    "esc", "fmt_num", "next_svg_id",
-    "_esc", "_fmt_num", "_next_svg_id",
+    "esc", "fmt_num", "next_svg_id", "svg_gauge",
+    "_esc", "_fmt_num", "_next_svg_id", "_svg_gauge",
 ]

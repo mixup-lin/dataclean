@@ -7,17 +7,15 @@ POST /execute（校验并执行）→ GET /result/<run_id>（结果页）。
 """
 from __future__ import annotations
 
-import html
 import json
-import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 import pytest
 
-import rules
 import webapp
+from tests.harness_common import extract_rule_json, provider_context
 from tests.provider_fixture import FixtureProvider
 
 INTENT_CLEAN = "提取区县为鼓楼区的数据，其中成交价空值置为0，其他字段空值置为null"
@@ -88,36 +86,24 @@ def _post_plan(
     *, columns: Optional[List[str]] = None, alias_text: str = "",
     endpoint: str = "/plan",
 ) -> webapp.Reply:
-    """POST 工作台表单，返回页面；provider 由用例注入。"""
-    original = rules.get_provider
-    rules.get_provider = lambda: FixtureProvider(rule=llm_rule)
-    try:
-        form = {
-            "intent": [intent],
-            "source_path": [path],
-            "source_format": ["csv"],
-            "columns": [",".join(columns or [])],
-            "column_aliases": [alias_text],
-            "formats": ["csv"],
-            "report": ["1"],
-            "generation_path": ["legacy"],
-        }
+    """POST 工作台表单，返回页面；provider 由用例局部注入。"""
+    form = {
+        "intent": [intent],
+        "source_path": [path],
+        "source_format": ["csv"],
+        "columns": [",".join(columns or [])],
+        "column_aliases": [alias_text],
+        "formats": ["csv"],
+        "report": ["1"],
+        "generation_path": ["legacy"],
+    }
+    with provider_context(FixtureProvider(rule=llm_rule)):
         return webapp.handle_request("POST", endpoint, {}, form, state)
-    finally:
-        rules.get_provider = original
-
-
-_RULE_AREA = re.compile(
-    r'<textarea class="code" name="rule_json" rows="16"[^>]*>(.*?)</textarea>',
-    re.S,
-)
 
 
 def _rule_from_page(reply: webapp.Reply) -> Dict[str, Any]:
     assert reply.status == 200, reply.body[:800]
-    match = _RULE_AREA.search(reply.body)
-    assert match, "生成页未渲染规则编辑器"
-    return json.loads(html.unescape(match.group(1)))
+    return extract_rule_json(reply.body)
 
 
 def _post_execute(rule: Dict[str, Any], state: Any

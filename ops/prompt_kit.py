@@ -38,11 +38,15 @@ FAMILIES: Dict[str, Dict[str, Any]] = {
             "禁止把组合流程套进某一种固定顺序；steps 的顺序必须与描述的「然后/最后」一致。",
             "禁止因为数据里没有「季度列」就放弃按季度分析：用 date_part(parts=[\"year\",\"quarter\"], bucket=\"年季度\") 推导。",
             "禁止因为数据里没有公式列就忽略公式：用 expr 按 operands + expression 动态派生。",
+            "禁止在「平均单价=金额/面积」这类比值均价里漏掉成对 notna 过滤："
+            "空金额会带着完整面积进入 Σ分母，均价被稀释；必须在 expr 之前加 filter(notna 金额 AND notna 面积)。",
         ],
         "check": [
             "描述里出现的每个动作都要有对应原语：去重→dedupe，提取/筛选→filter，",
             "  显式公式→expr，按季度/月/年→date_part，分析趋势/汇总→aggregate/count_rows。",
             "「A 或 B」类条件写进同一个 filter 的 conditions 并设 logic=or。",
+            "显式比值指标：aggregate 用 sum(分子)/sum(分母) 的 ratio，aggregation 后再 expr 算 Σ分子/Σ分母；"
+            "  expr 之前先 filter 让分子分母成对 notna。",
         ],
     },
     "rate": {

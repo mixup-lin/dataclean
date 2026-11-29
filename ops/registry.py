@@ -49,6 +49,34 @@ class OpSpec:
     prompt_example: Optional[Dict[str, Any]] = None
     meta: Dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def schema_kind(self) -> str:
+        """Schema 主路径暴露的 kind；空串表示仅可通过显式规则 JSON 使用。"""
+        return OP_TO_SCHEMA_KIND.get(self.name, "")
+
+
+# Schema kind → 执行算子注册名。名称映射只在这里声明一次，Schema 提示词、
+# 校验器与编译器都从这张表派生，避免 count/count_rows、formula/expr 漂移。
+SCHEMA_KIND_TO_OP: Dict[str, str] = {
+    "dedupe": "dedupe",
+    "join": "join",
+    "filter": "filter",
+    "fill": "fill",
+    "outlier": "outlier",
+    "formula": "expr",
+    "date_filter": "date_filter",
+    "date_part": "date_part",
+    "dropna": "dropna",
+    "aggregate": "aggregate",
+    "count": "count_rows",
+    "pivot": "pivot",
+    "rate": "rate",
+    "sort": "sort",
+    "select": "select",
+}
+OP_TO_SCHEMA_KIND: Dict[str, str] = {
+    op: kind for kind, op in SCHEMA_KIND_TO_OP.items()
+}
 
 _REGISTRY: Dict[str, OpSpec] = {}
 _LOADED = False
@@ -97,6 +125,8 @@ def ops_by_layer(layer: int) -> List[OpSpec]:
 __all__ = [
     "ParamSpec",
     "OpSpec",
+    "SCHEMA_KIND_TO_OP",
+    "OP_TO_SCHEMA_KIND",
     "register_op",
     "ensure_loaded",
     "get_op",

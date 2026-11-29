@@ -762,6 +762,18 @@ body.dc-vue-ready #main,
 body.dc-vue-ready .view-controls {
   display: none !important;
 }
+/* SSR 骨架被隐藏后，由 app.js 的镜像节点保留导航 aria-current 与
+   role="status" 语义：视觉不可见，但仍进入可访问性树。skip-link 本身
+   不在隐藏容器内，仅由脚本改指 #dc-vue-root（该节点设 tabindex="-1"）。 */
+.dc-v-a11y {
+  position: absolute !important;
+  width: 1px !important; height: 1px !important;
+  padding: 0 !important; margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  clip-path: inset(50%) !important;
+  white-space: nowrap !important; border: 0 !important;
+}
 .dc-v-hero {
   position: relative; overflow: hidden;
   background: linear-gradient(135deg, #1E3A8A 0%, #2563EB 55%, #0EA5E9 100%);

@@ -6,14 +6,20 @@ POST /execute → GET /result/<run_id>。模型输出由测试侧 Provider 提�
 但 Schema 校验、编译、规则校验、执行与报告全部为产品真实实现。
 
 输出：output/sqlite_matrix_report.md
+
+重要：模型输出由测试侧 Provider 提供，**为脚本化响应／非真实 LLM**；
+Schema 校验、编译、执行与断言为产品真实实现。真实模型基线只引用
+``measure_prompt_accuracy.py`` / ``evaluate_schema_accuracy.py`` 的报告。
 """
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List
 
 import pandas as pd
 
+from tests.harness_common import md_cell, remove_own_artifacts
 from tests.sqlite_harness import assert_common, build_cases, run_case
 
 REPORT = Path("output/sqlite_matrix_report.md")
@@ -25,6 +31,13 @@ def _check_case(record: Dict[str, Any]) -> List[str]:
     if case.plan_error:
         if not record.get("plan_error_ok"):
             return [f"/plan 未返回预期错误 {case.plan_error!r}"]
+        if case.id == "error_write_sql_blocked":
+            # 不能只看错误文案：必须核对数据库行数未被写 SQL 改变。
+            with sqlite3.connect(str(record["db_path"])) as conn:
+                left = int(conn.execute("SELECT COUNT(*) FROM data").fetchone()[0])
+            expected = len(case.tables["data"])
+            if left != expected:
+                return [f"只读守卫未能阻止写 SQL：期望 {expected} 行，实际 {left} 行"]
         return []
     problems: List[str] = []
     try:
@@ -48,15 +61,16 @@ def _preview(frame: pd.DataFrame, limit: int = 5) -> str:
     head = frame.head(limit)
     if head.empty:
         return "_（0 行）_"
-    cols = [str(c) for c in head.columns]
+    cols = [md_cell(c) for c in head.columns]
     lines = ["| " + " | ".join(cols) + " |",
              "| " + " | ".join("---" for _ in cols) + " |"]
     for _, row in head.iterrows():
-        lines.append("| " + " | ".join(str(row[c])[:32] for c in cols) + " |")
+        lines.append("| " + " | ".join(md_cell(row[c], 32) for c in head.columns) + " |")
     return "\n".join(lines)
 
 
 def main() -> int:
+    remove_own_artifacts([REPORT])
     BASE.mkdir(parents=True, exist_ok=True)
     cases = build_cases()
     records: List[Dict[str, Any]] = []
@@ -74,13 +88,15 @@ def main() -> int:
     lines: List[str] = [
         "# SQLite 全场景端到端验证报告",
         "",
+        "> **脚本化响应／非真实 LLM**：模型输出由测试侧 Provider 提供"
+        "（Schema JSON 或 legacy 规则 JSON），不向 `/execute` 直接注入答案规则；"
+        "Schema 校验、确定性编译、白名单校验、执行、报告与独立期望断言均为产品真实实现。"
+        "真实 LLM 基线只引用 `output/prompt_quality_report.json` / "
+        "`output/schema_accuracy_report.md`。",
+        "",
         f"验证链路：**自然语言描述 → `POST /plan` → 规则 JSON → "
         f"`POST /execute` → `GET /result/<run_id>`**。"
         f"共 {len(records)} 个场景，通过 {passed} 个。",
-        "",
-        "模型输出由测试侧 Provider 提供（Schema JSON 或 legacy 规则 JSON），"
-        "不向 `/execute` 直接注入答案规则；Schema 校验、确定性编译、白名单校验、"
-        "执行、报告与独立期望断言均为产品真实实现。",
         "",
         "## 场景总览",
         "",
@@ -91,10 +107,11 @@ def main() -> int:
         case = record["case"]
         summary = record.get("summary") or {}
         lines.append(
-            f"| {case.id} | {case.category} | {record.get('generation_path', '-')} | "
+            f"| {md_cell(case.id)} | {md_cell(case.category)} | "
+            f"{md_cell(record.get('generation_path', '-'))} | "
             f"{record.get('plan_status', '-')} | {record.get('execute_status', '-')} | "
             f"{record.get('result_page_status', '-')} | "
-            f"{summary.get('task', {}).get('task_type', '-')} | "
+            f"{md_cell(summary.get('task', {}).get('task_type', '-'))} | "
             f"{summary.get('rows', '-')} | "
             f"{'PASS' if not record['problems'] else 'FAIL'} |"
         )

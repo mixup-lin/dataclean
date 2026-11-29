@@ -40,13 +40,16 @@ from ops import contract
 from ops.conditions import condition_columns
 from ops.compiler import compile_rule, reconcile_rule_columns
 from ops.constants import PCT_DEN_COL, PCT_NUM_COL, aggregate_pairs, pct_alias
-from ops.errors import RuleValidationError
+from ops.errors import RecoverableStepError, RuleValidationError
 from ops.guards import validate_source_path
 from ops.registry import get_op
 from rules import assert_valid_rule, probe_columns, rule_to_config
 from sources import read_sources
 
 LOGGER = logging.getLogger("etl")
+
+# 清洗后行数低于原始行数的这一比例时，触发"行数骤降"保护。
+CLEANING_FALLBACK_MIN_RATIO = 0.1
 
 # ------------------------------------------------------------
 # 兼容别名：算子实现已迁移到 ops.builtin（注册表驱动，避免双份逻辑）
@@ -66,6 +69,15 @@ from ops.builtin.reshape_ops import apply_pivot as _apply_pivot  # noqa: F401
 # ============================================================
 # 单步执行
 # ============================================================
+def _is_recoverable_step_error(exc: Exception) -> bool:
+    """仅显式的 RecoverableStepError 可降级为 skipped。
+
+    历史实现用中文错误文本（"列不存在"/"空输入"）匹配，导致 rate /
+    aggregate 等核心分析算子的缺列异常也被判为可恢复，步骤被跳过后
+    仍照常产出"成功"结果，口径完全错误。现在按异常类型判定，文本
+    不再参与控制流；分析类算子由调用方按注册表角色强制硬失败。
+    """
+    return isinstance(exc, RecoverableStepError)
 
 
 def apply_step(
@@ -88,7 +100,7 @@ def apply_steps(
     frames: Optional[Dict[str, pd.DataFrame]] = None,
     context: Optional[Dict[str, Any]] = None,
 ) -> Tuple[pd.DataFrame, List[Dict[str, Any]]]:
-    """顺序执行 steps；单步失败记录为 skipped 并继续，保证流程可完成。"""
+    """顺序执行 steps；仅缺列/空输入降级为 skipped，其余异常硬失败。"""
     logs: List[Dict[str, Any]] = []
     for idx, step in enumerate(steps):
         started = time.monotonic()
@@ -109,7 +121,17 @@ def apply_steps(
                 "规则步骤 %d [%s] 完成: %d → %d 行 (%s)",
                 idx, step.get("op"), before, len(df), note,
             )
-        except Exception as exc:  # noqa: BLE001 - 单步失败不中断整体
+        except Exception as exc:  # noqa: BLE001 - 区分可恢复降级与数据正确性错误
+            spec = get_op(str(step.get("op")))
+            # 分析类算子决定最终结果口径，任何失败都不得降级为 skipped；
+            # 其它步骤只有显式声明的可恢复异常才允许跳过。
+            critical = spec is not None and spec.role == "analysis"
+            if critical or not _is_recoverable_step_error(exc):
+                LOGGER.error(
+                    "规则步骤 %d [%s] 执行失败，中止流程：%s: %s",
+                    idx, step.get("op"), type(exc).__name__, exc,
+                )
+                raise
             rec.update(
                 status="skipped", rows_after=before,
                 note=f"已跳过：{type(exc).__name__}: {exc}",
@@ -202,13 +224,23 @@ def execute_rule(
 ) -> Dict[str, Any]:
     """按规则执行完整流程，返回执行摘要并落盘全部产物。
 
-    输入  : 规则 JSON（version 1.0）、输出根目录、可选 Provider 元信息。
+    输入  : 规则 JSON（版本由 ``rules.RULE_VERSION`` 定义，当前 2.0）、
+            输出根目录、可选 Provider 元信息。
     输出  : Dict{run_id, rule, stages, metrics, artifacts, report_name, task, ...}。
     """
     started_all = time.monotonic()
     rule = dict(rule)
     main_source, resolved = _resolve_sources(rule, allowed_root)
-    columns = _probe_all_columns(resolved)
+    actual_columns = _probe_all_columns(resolved)
+    probed = [str(c) for c in (rule.get("columns_probed") or [])]
+    if probed:
+        # 生成期列集合是规则的契约；执行期探测仅用于审计差异，不静默改写口径。
+        columns = probed
+        unexpected = [c for c in probed if c not in actual_columns]
+        if unexpected:
+            LOGGER.warning("规则固化的列在实际数据源中缺失：%s", unexpected[:8])
+    else:
+        columns = actual_columns
 
     # 编译/降解：列名对齐 → 契约校验 → 强类型可执行步骤
     plan = compile_rule(rule, columns)
@@ -245,14 +277,26 @@ def execute_rule(
 
     df, clean_report = stage("数据清洗", clean_data, df_raw, config)
     safety_warnings: List[str] = []
-    if len(df_raw) and len(df) < max(1, int(len(df_raw) * 0.1)):
-        LOGGER.warning("清洗导致行数骤降 %d/%d，启用安全回退", len(df), len(df_raw))
-        safety_warnings.append(
-            f"清洗后仅剩 {len(df)}/{len(df_raw)} 行（fill_missing=drop 或异常值删除过度），"
-            "已自动改用不删行的清洗配置重跑，避免结果为空"
+    cleaning_overridden = False
+    override_reason = ""
+    if len(df_raw) and len(df) < max(1, int(len(df_raw) * CLEANING_FALLBACK_MIN_RATIO)):
+        reason = (
+            f"清洗后仅剩 {len(df)}/{len(df_raw)} 行"
+            "（fill_missing=drop 或异常值删除过度）"
         )
-        config = dc_replace(config, fill_missing="median", outlier_action="report")
-        df, clean_report = clean_data(df_raw, config)
+        # 清洗策略不得静默改写：只有显式开启 allow_cleaning_fallback 才重跑，
+        # 且在摘要顶层标注，避免落盘规则与实际执行配置不一致而用户不知情。
+        if bool(rule.get("options", {}).get("allow_cleaning_fallback", False)):
+            LOGGER.warning("%s，按显式开关启用安全回退", reason)
+            override_reason = reason + "；已按 allow_cleaning_fallback=true 改用不删行配置重跑"
+            safety_warnings.append(override_reason)
+            config = dc_replace(config, fill_missing="median", outlier_action="report")
+            df, clean_report = clean_data(df_raw, config)
+            cleaning_overridden = True
+        else:
+            override_reason = reason + "；未改写清洗策略（allow_cleaning_fallback 默认关闭）"
+            safety_warnings.append(override_reason)
+            LOGGER.warning("%s", override_reason)
 
     # 还原原始缺失位置，保证 isna / notna / 数值比较不被填充值污染
     _restore_missing_masks(df, missing_masks)
@@ -414,10 +458,14 @@ def execute_rule(
         "step_logs": step_logs,
         "reconcile_warnings": reconcile_warnings,
         "safety_warnings": safety_warnings,
+        "cleaning_overridden": cleaning_overridden,
+        "override_reason": override_reason,
         "artifacts": artifacts,
         "formats": formats,
         "report_name": Path(report_path).name if report_path else "",
         "task_report_name": Path(task_report_path).name if task_report_path else "",
+        "profile_degraded": "画像构建失败" in str(getattr(profile, "note", "")),
+        "report_missing": bool(rule.get("output", {}).get("report", True)) and not report_path,
         "result_csv": result_csv,
         "rows": len(df),
         "columns": len(df.columns),

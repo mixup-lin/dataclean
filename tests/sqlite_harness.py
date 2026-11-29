@@ -20,17 +20,17 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pandas as pd
 
-import rules
 import webapp
 from tests.conftest import extract_rule_from_plan_body
+from tests.harness_common import (
+    SCI_RE as SCI, has_number, provider_context as _provider_context,
+)
 from tests.provider_fixture import FixtureProvider
 from tests.test_full_pipeline_matrix import (
     _dim_frame,
     _sales_frame,
     _scenario_cases,
 )
-
-SCI = __import__("re").compile(r"(?<![\w\"-])-?\d+(?:\.\d+)?e[+-]\d+", __import__("re").I)
 
 
 # --------------------------------------------------------------------
@@ -94,13 +94,9 @@ def schema_payload(
 
 @contextmanager
 def provider_context(payload: Dict[str, Any]):
-    """临时替换 rules.get_provider，退出后一定恢复。"""
-    original = rules.get_provider
-    rules.get_provider = lambda: FixtureProvider(rule=payload)
-    try:
+    """临时替换 rules.get_provider，退出后一定恢复（复用公共上下文管理器）。"""
+    with _provider_context(FixtureProvider(rule=payload)):
         yield
-    finally:
-        rules.get_provider = original
 
 
 # --------------------------------------------------------------------
@@ -163,7 +159,18 @@ def run_case(case: SqliteCase, base: Path) -> Dict[str, Any]:
     record["plan_status"] = plan.status
     record["plan_body"] = plan.body
     if case.plan_error:
-        record["plan_error_ok"] = plan.status == 200 and case.plan_error in plan.body
+        # 必须在 role="alert" 错误区块内命中具体文案；页面静态字段（如
+        # sqlite_query）本身含 "sql"，子串匹配会造成恒真假阳性。
+        marker = plan.body.find('role="alert"')
+        alert = plan.body[marker:marker + 1200] if marker >= 0 else ""
+        ok = plan.status == 200 and case.plan_error.lower() in alert.lower()
+        if ok:
+            try:
+                extract_rule_from_plan_body(plan.body)
+                ok = False  # 报错场景不应同时产出可执行规则
+            except AssertionError:
+                pass
+        record["plan_error_ok"] = ok
         return record
 
     if plan.status != 200:
@@ -394,7 +401,7 @@ def build_cases() -> List[SqliteCase]:
         schema=schema_payload([
             {"kind": "count", "by": ["小区"], "alias": "条数"},
         ], "count_group"),
-        plan_error="sql",
+        plan_error="syntax error",
     ))
     cases.append(SqliteCase(
         id="error_write_sql_blocked", category="异常",
@@ -443,8 +450,10 @@ def _check_rate(record: Dict[str, Any]) -> None:
     frame = record["result"]
     assert any("率" in c for c in frame.columns), list(frame.columns)
     assert record["summary"]["task"]["task_type"] == "proportion"
-    values = set(frame.iloc[0].astype(str)) if len(frame) else set()
-    assert any("70" in v or "30" in v for v in values), frame.to_dict("records")
+    values = list(frame.iloc[0]) if len(frame) else []
+    # 解析数值后精确比较：17 / 1700 这类子串不能再蒙混过关。
+    assert any(has_number(v, 70.0) or has_number(v, 30.0) for v in values), \
+        frame.to_dict("records")
 
 
 def _check_date_count(record: Dict[str, Any]) -> None:

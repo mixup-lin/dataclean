@@ -29,6 +29,9 @@ _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _COMPANY_SUFFIX_RE = re.compile(r"(有限责任公司|股份有限公司|有限公司|股份公司|公司|集团|厂|店)$")
 _PUNCT_RE = re.compile(r"[\s\(\)（）\[\]【】,，.。·、\-—_/\\'\"]+")
 
+# 相似度去重的最坏复杂度接近 O(n²)：超过该规模直接拒绝，不静默跑慢
+MAX_FUZZY_KEYS = 2000
+
 
 # ------------------------------------------------------------
 # convert_unit
@@ -258,12 +261,30 @@ def apply_dedupe_fuzzy(
         threshold = float(similarity)
         if not 0 < threshold <= 1:
             raise RuleValidationError(["dedupe_fuzzy.similarity 必须在 (0,1]"])
+        unique_keys = list(dict.fromkeys(keys))
+        if len(unique_keys) > MAX_FUZZY_KEYS:
+            raise RuleValidationError([
+                f"dedupe_fuzzy 相似度模式最多处理 {MAX_FUZZY_KEYS} 个不同键"
+                f"（当前 {len(unique_keys)}），请先精确去重或缩小数据范围"
+            ])
         groups: Dict[str, str] = {}
         canonical: List[str] = []
         for key in keys:
-            hit = difflib.get_close_matches(key, canonical, n=1, cutoff=threshold)
-            groups[key] = hit[0] if hit else key
-            if not hit:
+            best, best_score = "", 0.0
+            for cand in canonical:
+                la, lb = len(key), len(cand)
+                if not la or not lb:
+                    continue
+                # SequenceMatcher.ratio() 上界为 2*min/(len1+len2)，
+                # 上界都低于阈值时无需做昂贵的字符级比较
+                if 2 * min(la, lb) / (la + lb) < threshold:
+                    continue
+                score = difflib.SequenceMatcher(None, key, cand).ratio()
+                if score > best_score:
+                    best, best_score = cand, score
+            hit = best if best_score >= threshold else None
+            groups[key] = hit if hit is not None else key
+            if hit is None:
                 canonical.append(key)
         keys = keys.map(groups)
     before = len(df)
