@@ -50,6 +50,9 @@ class TaskProfile:
     panels: List[Dict[str, Any]] = field(default_factory=list)
     conclusion: str = ""
     note: str = ""
+    total_rows: int = 0
+    total_cols: int = 0
+    quality_full: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         """转成可 JSON 序列化的摘要（表格只保留元信息，不携带 DataFrame）。"""
@@ -64,12 +67,17 @@ class TaskProfile:
             "panels": self.panels,
             "conclusion": self.conclusion,
             "note": self.note,
+            "total_rows": self.total_rows,
+            "total_cols": self.total_cols,
+            "quality_full": self.quality_full,
             "tables": [
                 {
                     "name": str(t.get("name", "")),
                     "note": str(t.get("note", "")),
                     "rows": int(len(t.get("frame", [])))
                     if isinstance(t.get("frame"), pd.DataFrame) else int(t.get("rows", 0)),
+                    "truncated": bool(t.get("truncated", False)),
+                    "total_rows": int(t.get("total_rows", 0)),
                 }
                 for t in self.tables
             ],
@@ -87,6 +95,15 @@ def _num(value: Any) -> float:
     return 0.0 if math.isnan(num) or math.isinf(num) else num
 
 
+def _num_or_none(value: Any) -> Optional[float]:
+    """画像层安全转换：非数值/非有限值保持“未定义”，不得退化为 0。"""
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
 def _kpi(label: str, value: Any, hint: str = "", unit: str = "") -> Dict[str, Any]:
     if hasattr(value, "item") and not isinstance(value, (str, bytes)):
         try:
@@ -98,8 +115,12 @@ def _kpi(label: str, value: Any, hint: str = "", unit: str = "") -> Dict[str, An
     return {"label": str(label), "value": value, "hint": str(hint), "unit": str(unit)}
 
 
-def _pct(part: float, total: float) -> float:
-    return round(part / total * 100, 2) if total else 0.0
+def _pct(part: float, total: float) -> Optional[float]:
+    return round(part / total * 100, 2) if total else None
+
+
+def _pct_text(value: Optional[float], digits: int = 1) -> str:
+    return "未定义" if value is None else f"{value:.{digits}f}%"
 
 
 def _is_pct(name: str) -> bool:
@@ -203,7 +224,46 @@ def _label_pairs(
 
 
 def _main_table(df: pd.DataFrame, note: str = "") -> Dict[str, Any]:
-    return {"name": "主结果", "frame": df.head(MAX_ROWS).copy(), "note": note}
+    return {
+        "name": "主结果", "frame": df.head(MAX_ROWS).copy(), "note": note,
+        "truncated": len(df) > MAX_ROWS, "total_rows": int(len(df)),
+    }
+
+
+def _quality_full(df: pd.DataFrame) -> Dict[str, Any]:
+    """在全量结果上计算质量指标，展示截断帧不得参与统计。"""
+    rows, cols = int(len(df)), int(len(df.columns))
+    cells = rows * max(cols, 1)
+    missing = int(df.isna().sum().sum())
+    missing_by_col = df.isna().sum()
+    return {
+        "total_rows": rows, "total_cols": cols,
+        "missing_cells": missing,
+        "missing_rate": round(missing / cells * 100, 4) if cells else 0.0,
+        "duplicate_rows": int(df.duplicated().sum()),
+        "missing_by_col": {str(k): int(v) for k, v in missing_by_col.items()},
+    }
+
+
+def _attach_full_statistics(profile: TaskProfile, frame: pd.DataFrame) -> TaskProfile:
+    profile.total_rows = int(len(frame))
+    profile.total_cols = int(len(frame.columns))
+    profile.quality_full = _quality_full(frame)
+    if not profile.tables:
+        profile.tables = [_main_table(frame)]
+    for index, table in enumerate(profile.tables):
+        # 只有主表缺失行数时才继承主结果行数；附表必须按自身帧计，避免误标。
+        table_frame = table.get("frame", frame)
+        own_rows = int(len(table_frame)) if isinstance(table_frame, pd.DataFrame) else 0
+        if index == 0 or table.get("name") == "主结果":
+            truncated = bool(len(frame) > MAX_ROWS)
+            default_rows = int(len(frame))
+        else:
+            truncated = bool(own_rows > MAX_ROWS)
+            default_rows = own_rows
+        table.setdefault("truncated", truncated)
+        table.setdefault("total_rows", default_rows)
+    return profile
 
 
 def _total_values(df: pd.DataFrame, column: str) -> Tuple[float, List[float]]:
@@ -477,13 +537,9 @@ def _rate_profile(df: pd.DataFrame, rule: Dict[str, Any], **_: Any) -> TaskProfi
     total = hit + miss
     num_count = miss if numerator == "miss" else hit
     den_count = {"total": total, "hit": hit, "miss": miss}.get(denominator, total)
-    # 执行层 rate 算子在分母为 0 时保留 NaN（未定义）；画像层不得把
-    # "未定义" 显示成 0.0。已算出的结果列是权威口径，优先直接读取。
-    computed = pd.to_numeric(df[alias], errors="coerce").dropna() if alias in df.columns else []
-    if len(computed):
-        rate = round(float(computed.iloc[0]), 2)
-    else:
-        rate = round(num_count / den_count * 100, 2) if den_count else None
+    # headline 必须由全表 hit/miss/total 复算，不能取首组比率。
+    # 分母为 0 时保持未定义，与 rate 算子的 NaN 契约一致。
+    rate = round(num_count / den_count * 100, 2) if den_count else None
     complement_rate = round((total - num_count) / total * 100, 2) if total else None
     ratio = round(hit / miss, 4) if miss else None
     dim = next((c for c in _as_cols(step.get("by")) if c in df.columns), "")
@@ -545,14 +601,17 @@ def _proportion_profile(
     if (scope == "condition" or len(df) == 1) and {"分子", "分母"} <= set(df.columns):
         numerator = _num(df["分子"].iloc[0])
         denominator = _num(df["分母"].iloc[0])
-        ratio = _num(df[alias].iloc[0]) if alias in df.columns else _pct(numerator, denominator)
+        ratio = _num_or_none(df[alias].iloc[0]) if alias in df.columns else None
+        if ratio is None:
+            # 占比列写“未定义”或空值时回退到分子/分母复算，零分母仍保持未定义。
+            ratio = _pct(numerator, denominator)
         return TaskProfile(
             task_type="proportion",
             title="条件占比分析",
             primary_dim="条件",
             value_col=alias or "占比",
             kpis=[
-                _kpi("总体占比", round(ratio, 2), "命中 / 全部", "%"),
+                _kpi("总体占比", "未定义" if ratio is None else round(ratio, 2), "命中 / 全部", "%"),
                 _kpi("命中条数", int(numerator), "满足条件的记录"),
                 _kpi("样本总量", int(denominator), "参与比较的全部记录"),
                 _kpi("未命中", int(max(denominator - numerator, 0)), "分母 - 分子"),
@@ -564,7 +623,7 @@ def _proportion_profile(
             tables=[_main_table(df, "条件占比汇总（分子 / 分母 / 占比）")],
             conclusion=(
                 f"满足条件的记录 {_fmt_num(numerator)} 条，占全部"
-                f" {_fmt_num(denominator)} 条的 {ratio:.1f}%。"
+                f" {_fmt_num(denominator)} 条的 {_pct_text(ratio)}。"
             ),
             note="占比 = 满足条件行数 / 全部行数 × 100%，分母保留清洗后的全部样本。",
         )
@@ -577,7 +636,7 @@ def _proportion_profile(
     if has_parts:
         num = pd.to_numeric(df["分子"], errors="coerce").fillna(0.0)
         den = pd.to_numeric(df["分母"], errors="coerce").fillna(0.0)
-        ratio_series = (num / den.where(den != 0) * 100).fillna(0.0)
+        ratio_series = num / den.where(den != 0) * 100
         ordered = pd.DataFrame({
             "_label": df[dim].astype(str).to_numpy(),
             "_num": num.to_numpy(),
@@ -603,14 +662,16 @@ def _proportion_profile(
     charts: List[Dict[str, Any]] = []
 
     if group_scope:
-        max_share = round(float(ratio_series.max()) if len(ratio_series) else top[1], 2)
-        avg_share = round(float(ratio_series.mean()) if len(ratio_series) else 0.0, 2)
+        max_value = float(ratio_series.max()) if len(ratio_series) else top[1]
+        avg_value = float(ratio_series.mean()) if len(ratio_series) else 0.0
+        max_share = round(max_value, 2) if math.isfinite(max_value) else None
+        avg_share = round(avg_value, 2) if math.isfinite(avg_value) else None
         groups = int(df[dim].nunique(dropna=True)) if dim else int(len(df))
         kpis = [
             _kpi("分组数", groups, f"按 {dim} 分组" if dim else "分组数"),
             _kpi("明细行数", int(len(df)), f"含 {within or '组内维度'} 的明细"),
-            _kpi("最大组内占比", max_share, "单组内的最高占比", "%"),
-            _kpi("平均组内占比", avg_share, "各组内占比均值", "%"),
+            _kpi("最大组内占比", "未定义" if max_share is None else max_share, "单组内的最高占比", "%"),
+            _kpi("平均组内占比", "未定义" if avg_share is None else avg_share, "各组内占比均值", "%"),
         ]
         title = f"{dim}组内占比分析" if dim else "组内占比分析"
         if has_parts:
@@ -626,8 +687,8 @@ def _proportion_profile(
             })
         conclusion = (
             f"{len(df)} 行明细按 {dim or '分组'} 分为 {groups} 组，"
-            f"以 {within or '组内维度'} 归一；最大组内占比 {max_share:.1f}%，"
-            f"平均 {avg_share:.1f}%。"
+            f"以 {within or '组内维度'} 归一；最大组内占比 {_pct_text(max_share)}，"
+            f"平均 {_pct_text(avg_share)}。"
         )
     else:
         groups = int(len(df))
@@ -677,11 +738,13 @@ def _ranking_profile(df: pd.DataFrame, rule: Dict[str, Any], **_: Any) -> TaskPr
     total = full_total or sum(v for _, v in pairs)
     top = pairs[0] if pairs else ["—", 0.0]
     top3 = sum(v for _, v in pairs[:3])
+    top3_share = _pct(top3, total)
     kpis = [
         _kpi("参与排名", int(len(df)), "结果行数"),
         _kpi(f"第 1 名 · {top[0]}", top[1], "最高分组的数值"),
         _kpi("前 3 合计", top3, "Top3 数值之和"),
-        _kpi("前 3 占比", round(_pct(top3, total), 2), "Top3 / 全部合计", "%"),
+        _kpi("前 3 占比", "未定义" if top3_share is None else top3_share,
+             "Top3 / 全部合计", "%"),
     ]
     charts = [{
         "kind": "hbar",
@@ -690,7 +753,7 @@ def _ranking_profile(df: pd.DataFrame, rule: Dict[str, Any], **_: Any) -> TaskPr
     }] if pairs else []
     conclusion = (
         f"{dim or '分组'}按 {value_col or '数值'} 排序，"
-        f"{top[0]} 以 {_fmt_num(top[1])} 居首，前 3 名合计占 {_pct(sum(v for _, v in pairs[:3]), total):.1f}%。"
+        f"{top[0]} 以 {_fmt_num(top[1])} 居首，前 3 名合计占 {_pct_text(top3_share)}。"
     )
     return TaskProfile(
         task_type="ranking",
@@ -774,10 +837,12 @@ def _distribution_profile(
     full_total, _all = _total_values(df, value_col)
     total = full_total or sum(v for _, v in pairs)
     mode = max(pairs, key=lambda p: p[1]) if pairs else ["—", 0.0]
+    mode_share = _pct(mode[1], total)
     kpis = [
         _kpi("区间数", int(len(df)) or len(pairs), "分箱后的段数"),
         _kpi("众数区间", mode[0], "记录最多的区间"),
-        _kpi("众数区间占比", round(_pct(mode[1], total), 2), "该区间 / 合计", "%"),
+        _kpi("众数区间占比", "未定义" if mode_share is None else mode_share,
+             "该区间 / 合计", "%"),
         _kpi("样本量", int(total), "参与统计的记录数"),
     ]
     charts = [{
@@ -787,7 +852,7 @@ def _distribution_profile(
     }] if pairs else []
     conclusion = (
         f"共划分 {len(pairs)} 个区间，{mode[0]} 记录最多（{_fmt_num(mode[1])} 条，"
-        f"占 {_pct(mode[1], total):.1f}%）。"
+        f"占 {_pct_text(mode_share)}）。"
     )
     return TaskProfile(
         task_type="distribution",
@@ -1083,7 +1148,7 @@ def fallback_profile(df: pd.DataFrame) -> TaskProfile:
         value_col="",
         kpis=[_kpi("结果行数", int(len(frame)), "处理后记录数")],
         charts=[],
-        tables=[{"name": "主结果", "frame": frame.head(MAX_ROWS).copy(), "note": ""}],
+        tables=[_main_table(frame)],
         panels=_derive_panels("detail", ()),
         conclusion=f"共 {_fmt_num(len(frame))} 行 × {len(frame.columns)} 列。",
         note="自动画像不可用，已按明细视图展示。",
@@ -1103,6 +1168,7 @@ def build_profile(
     frame = df if isinstance(df, pd.DataFrame) else pd.DataFrame()
     if frame.empty:
         profile = fallback_profile(frame)
+        _attach_full_statistics(profile, frame)
         profile.title = "执行结果为空"
         profile.conclusion = "清洗或筛选后没有剩余数据，请放宽筛选条件后重试。"
         profile.note = "结果为空时仅展示执行摘要与规则，不渲染图表。"
@@ -1118,9 +1184,11 @@ def build_profile(
     except Exception as exc:  # noqa: BLE001 - 画像异常留日志，降级不静默
         LOGGER.exception("任务画像构建失败，降级为明细视图：%s", type(exc).__name__)
         profile = fallback_profile(frame)
+        _attach_full_statistics(profile, frame)
         profile.note = f"画像构建失败（{type(exc).__name__}）：{str(exc)[:160]}；已降级为明细视图"
         return profile
 
+    _attach_full_statistics(profile, frame)
     if not profile.tables:
         profile.tables = [_main_table(frame)]
     profile.kpis = profile.kpis[:6]

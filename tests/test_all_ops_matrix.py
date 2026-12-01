@@ -121,7 +121,7 @@ STEPS = {
              "true_label": "有值", "false_label": "空值", "alias": "有值率"},
     "resample": {"op": "resample", "column": "日期", "freq": "M", "funcs": ["mean"]},
     "semi_join": {"op": "semi_join", "right": "right", "left_on": "键", "right_on": "键"},
-    "union": {"op": "union", "right": "right"},
+    "union": {"op": "union", "right": "right", "keep": "all"},
 }
 
 ALL_NAMES = [s.name for s in all_ops()]

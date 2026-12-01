@@ -38,10 +38,11 @@ def apply_union(df: pd.DataFrame, step: Dict[str, Any], frames=None, ctx=None) -
     source_frame = (frames or {}).get(alias)
     if source_frame is None:
         raise RuleValidationError([f"合并数据源不存在：{alias}"])
-    merged, stats = union_frames(df, source_frame)
+    merged, stats = union_frames(df, source_frame, keep=str(step.get("keep") or "strict"))
     if ctx is not None:
         ctx.setdefault("unions", []).append({"alias": alias, **stats})
-    return merged, f"纵向合并 {alias}：{stats['rows']} 行（{len(stats['columns'])} 列）"
+    policy = "严格同列" if stats["keep"] == "strict" else "保留全部列，缺失侧补 NA"
+    return merged, f"纵向合并 {alias}：{stats['rows']} 行（{len(stats['columns'])} 列；{policy}）"
 
 
 def _refs_join(step: Dict[str, Any]) -> List[str]:
@@ -65,6 +66,8 @@ def _validate_join(step, known, tag, errors) -> None:
 def _validate_union(step, known, tag, errors) -> None:
     if not isinstance(step.get("right"), str) or not step.get("right"):
         errors.append(f"{tag}.right 必须是数据源别名")
+    if step.get("keep", "strict") not in ("strict", "all"):
+        errors.append(f"{tag}.keep 必须是 strict / all")
 
 
 register_op(OpSpec(
@@ -75,7 +78,7 @@ register_op(OpSpec(
 ))
 register_op(OpSpec(
     name="union", layer=2, role="analysis", execute=apply_union, validate=_validate_union,
-    params=(ParamSpec("right", str, required=True),),
-    summary="纵向合并多表", task_hint="join",
-    prompt_example={"op": "union", "right": "<别名>"},
+    params=(ParamSpec("right", str, required=True), ParamSpec("keep", str, enum=("strict", "all"))),
+    summary="纵向合并多表（默认严格同列，keep=all 保留全部列）", task_hint="join",
+    prompt_example={"op": "union", "right": "<别名>", "keep": "strict"},
 ))

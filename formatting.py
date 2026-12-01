@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import html as _html
+import math
 import threading
 from typing import Any
 
@@ -33,7 +34,7 @@ def fmt_num(x: Any) -> str:
         xf = float(x)
     except (TypeError, ValueError, OverflowError):
         return str(x)
-    if np.isnan(xf):
+    if not math.isfinite(xf):
         return "—"
     if xf == int(xf) and abs(xf) < 1e16:
         return f"{int(xf):,}"

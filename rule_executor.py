@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import copy
 import logging
 import time
 from dataclasses import replace as dc_replace
@@ -29,6 +30,7 @@ from etl_pipeline import (
 )
 from etl_pipeline import _fmt_num, _quality_score
 from exporters import (
+    _csv_float,
     copy_report,
     export_dataframe,
     export_rule,
@@ -43,7 +45,7 @@ from ops.constants import PCT_DEN_COL, PCT_NUM_COL, aggregate_pairs, pct_alias
 from ops.errors import RecoverableStepError, RuleValidationError
 from ops.guards import validate_source_path
 from ops.registry import get_op
-from rules import assert_valid_rule, probe_columns, rule_to_config
+from rules import assert_valid_rule, probe_column_map, probe_columns, rule_to_config
 from sources import read_sources
 
 LOGGER = logging.getLogger("etl")
@@ -169,6 +171,60 @@ def _resolve_sources(
     return resolved["main"], resolved
 
 
+# 仅这些字段承载「列名」语义；value / parts / lower / upper 等是字面量或参数，
+# 即使恰好与原始表头同名也不能改写。join.right 是数据源别名，也排除在外。
+_COLUMN_REF_KEYS = {
+    "column", "columns", "by", "within", "left", "left_on", "right_on", "on",
+    "subset", "index", "id_vars", "value_vars", "operands", "group_by",
+    "pivot_index", "pivot_columns", "pivot_values",
+}
+_OP_EXTRA_REF_KEYS = {
+    "derive": {"right"},
+    "date_diff": {"right"},
+    "cross_column_filter": {"right"},
+    "pivot": {"values"},
+}
+
+
+def _remap_legacy_columns(value: Any, mapping: Dict[str, str]) -> bool:
+    """按算子契约改写列引用（含 columns_probed），不触碰字面量与业务文本。"""
+    if not isinstance(value, dict):
+        return False
+    changed = False
+
+    def walk(node: Any, key: str, ref_keys: set) -> Any:
+        nonlocal changed
+        if isinstance(node, dict):
+            for k, v in list(node.items()):
+                node[k] = walk(v, str(k), ref_keys)
+            return node
+        if isinstance(node, list):
+            for idx, item in enumerate(node):
+                node[idx] = walk(item, key, ref_keys)
+            return node
+        if key in ref_keys and isinstance(node, str) and node in mapping:
+            replacement = mapping[node]
+            if replacement != node:
+                changed = True
+                return replacement
+        return node
+
+    for step in value.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        ref_keys = _COLUMN_REF_KEYS | _OP_EXTRA_REF_KEYS.get(str(step.get("op")), set())
+        walk(step, "", ref_keys)
+
+    # 生成期固化的列集合同样是列引用，必须与步骤同步映射，否则契约校验会剔除步骤。
+    probed = value.get("columns_probed")
+    if isinstance(probed, list):
+        remapped = [mapping.get(str(c), c) if isinstance(c, str) else c for c in probed]
+        if remapped != probed:
+            value["columns_probed"] = remapped
+            changed = True
+    return changed
+
+
 def _probe_all_columns(resolved: Dict[str, Dict[str, Any]]) -> List[str]:
     columns: List[str] = []
     for src in resolved.values():
@@ -229,9 +285,30 @@ def execute_rule(
     输出  : Dict{run_id, rule, stages, metrics, artifacts, report_name, task, ...}。
     """
     started_all = time.monotonic()
-    rule = dict(rule)
+    # 后续会做旧列名/路径等规整；必须深拷贝，避免污染调用方持有的规则库对象。
+    rule = copy.deepcopy(rule)
     main_source, resolved = _resolve_sources(rule, allowed_root)
     actual_columns = _probe_all_columns(resolved)
+    column_maps = []
+    for src in resolved.values():
+        try:
+            column_maps.append(probe_column_map(src))
+        except Exception as exc:  # noqa: BLE001 - 旧数据源仍由规范探测兜底
+            LOGGER.warning("原始列名探测失败：%s", type(exc).__name__)
+    raw_to_normalized: Dict[str, str] = {}
+    for item in column_maps:
+        raw_to_normalized.update(item["column_map"])
+        actual_columns = list(dict.fromkeys(actual_columns + item["columns"]))
+    rule["columns_raw"] = list(dict.fromkeys(
+        str(c) for item in column_maps for c in item["columns_raw"]
+    ))
+    legacy_warnings: List[str] = []
+    if raw_to_normalized:
+        changed = _remap_legacy_columns(rule, raw_to_normalized)
+        if changed:
+            message = "旧规则列名已按原始表头映射为清洗后的规范化列名。"
+            legacy_warnings.append(message)
+            rule["assumptions"] = list(rule.get("assumptions") or []) + [message]
     probed = [str(c) for c in (rule.get("columns_probed") or [])]
     if probed:
         # 生成期列集合是规则的契约；执行期探测仅用于审计差异，不静默改写口径。
@@ -244,7 +321,7 @@ def execute_rule(
 
     # 编译/降解：列名对齐 → 契约校验 → 强类型可执行步骤
     plan = compile_rule(rule, columns)
-    reconcile_warnings = plan.warnings
+    reconcile_warnings = legacy_warnings + plan.warnings
     rule["steps"] = plan.steps
     rule["version"] = plan.version
     assert_valid_rule(rule, columns)
@@ -268,6 +345,9 @@ def execute_rule(
         return result
 
     df_raw = stage("读取数据源", read_data, config)
+    from ops.columns import normalize_columns
+
+    df_raw.columns = normalize_columns(list(df_raw.columns))
 
     # 条件判断必须基于原始的「空 / 非空」语义：清洗阶段的缺失填充会把
     # 「未成交」填成中位数、把文本空值填成 "Unknown"，从而抹掉两类区分。
@@ -367,7 +447,9 @@ def execute_rule(
     aux_views = _aux_views(base_df, profile, join_stats)
     table_artifacts = export_tables([frame for _, frame in aux_views], run_dir)
     profile.tables = profile.tables[:1] + [
-        {"name": name, "frame": frame, "note": "附表"} for name, frame in aux_views
+        {"name": name, "frame": frame, "note": "附表",
+         "truncated": len(frame) >= 200, "total_rows": len(frame)}
+        for name, frame in aux_views
     ]
 
     # ---------- 报告 ----------
@@ -392,8 +474,18 @@ def execute_rule(
 
     # ---------- 导出 ----------
     formats = rule.get("output", {}).get("formats", ["csv"])
+    if not isinstance(formats, list) or any(
+        f not in ("csv", "xlsx", "json") for f in formats
+    ):
+        raise RuleValidationError(["output.formats 非法，仅支持 csv/xlsx/json"])
+    if not formats:
+        formats = ["csv"]
+        safety_warnings.append("未指定导出格式，已回退为 CSV；结果页仍使用内部交换文件。")
     artifacts: List[Dict[str, Any]] = []
     t0 = time.monotonic()
+    result_table_path = run_dir / "result.csv"
+    df.to_csv(result_table_path, index=False, encoding="utf-8-sig",
+              float_format=_csv_float)
     artifacts += [
         a.to_dict()
         for a in export_dataframe(df, run_dir, formats, extra_sheets=aux_views)
@@ -434,7 +526,7 @@ def execute_rule(
     task_payload["tables"] = [
         {
             "name": entry.get("name", "结果"),
-            "file": "result.csv" if idx == 0 else (
+            "file": result_table_path.name if idx == 0 else (
                 table_artifacts[idx - 1].name if idx - 1 < len(table_artifacts) else ""
             ),
             "rows": int(len(entry.get("frame", []))),
@@ -467,6 +559,7 @@ def execute_rule(
         "profile_degraded": "画像构建失败" in str(getattr(profile, "note", "")),
         "report_missing": bool(rule.get("output", {}).get("report", True)) and not report_path,
         "result_csv": result_csv,
+        "result_table_file": result_table_path.name,
         "rows": len(df),
         "columns": len(df.columns),
         "elapsed": round(time.monotonic() - started_all, 3),

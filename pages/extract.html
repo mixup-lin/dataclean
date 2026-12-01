@@ -29,7 +29,7 @@
   <div class="grid two">
     <div class="card">
       <h2>文档输入</h2>
-      <p class="hint">三种选文件方式可叠加：<b>上传（可多选批量）</b>、<b>从服务器已有文件中选择</b>、或直接填路径。支持 PDF / DOCX / TXT / MD / CSV / PNG / JPG / WEBP 等。</p>
+      <p class="hint">三种选文件方式可叠加：<b>上传（可多选批量）</b>、<b>从服务器已有文件中选择</b>、或直接填路径。支持 PDF / DOCX / TXT / MD / CSV / PNG / JPG / WEBP 等。{{UPLOAD_HINT}}。</p>
       <form method="post" action="/extract" enctype="multipart/form-data"
             data-stages="保存上传文件,解析文档与语义定位字段,调用 LLM 结构化抽取,导出 JSON / CSV / Excel">
         <label class="field"><span>选择文档文件（可按住 Ctrl / Shift 多选，一次批量处理）</span>

@@ -9,6 +9,26 @@ permissions:
   contents: read
 
 jobs:
+  clean-checkout:
+    # 门禁作业：业务数据被 gitignore，干净检出不得依赖根目录 lots.csv。
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.lock.txt
+      - name: Verify no real data in checkout
+        run: test ! -e lots.csv
+      - name: Offline tests without real data
+        run: pytest -q -m "not real_data"
+      - name: Verify tests did not create real data file
+        run: test ! -e lots.csv
+
   test:
     runs-on: ubuntu-latest
     strategy:

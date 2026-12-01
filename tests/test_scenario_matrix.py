@@ -344,23 +344,13 @@ def test_date_and_notna_filters_survive_rate_normalization(sample_csv, tmp_path)
 # ------------------------------------------------------------
 # 5. 端到端：真实数据，两个方向互为正反例
 # ------------------------------------------------------------
-@pytest.fixture(scope="module")
-def real_csv():
-    path = Path("lots.csv")
-    if not path.exists():
-        pytest.skip("lots.csv 不存在，跳过真实数据矩阵")
-    return str(path.resolve())
-
-
-@pytest.mark.parametrize("intent, steps, expected", [
-    (INTENT_MISS, BAD_RULE_FORMS["contradictory_filters"],
-     ("未成交率", 7702, 12252, 19954, 61.4012)),
-    (INTENT_HIT, BAD_RULE_FORMS["assign_plus_count"],
-     ("成交率", 1116, 1472, 2588, 43.1221)),
+@pytest.mark.real_data
+@pytest.mark.parametrize("intent, steps, alias", [
+    (INTENT_MISS, BAD_RULE_FORMS["contradictory_filters"], "未成交率"),
+    (INTENT_HIT, BAD_RULE_FORMS["assign_plus_count"], "成交率"),
 ])
-def test_real_data_rate_matrix(real_csv, tmp_path, intent, steps, expected):
-    # 每条用例用自身描述里的筛选条件，替换掉形态样例里的固定条件
-    alias, hit, miss, total, rate = expected
+def test_real_data_rate_matrix(real_lots_path, tmp_path, intent, steps, alias):
+    # 每条用例用自身描述里的筛选条件，替换掉形态样例里的固定条件。
     work = _clone(steps)
     filter_col, filter_val = ("市", "福州") if alias == "未成交率" else ("区县", "鼓楼区")
     for step in work:
@@ -368,13 +358,19 @@ def test_real_data_rate_matrix(real_csv, tmp_path, intent, steps, expected):
             step["conditions"] = [
                 {"column": filter_col, "operator": "eq", "value": filter_val}
             ]
-    rule = make_rule(intent=intent, source_path=real_csv, steps=work,
+    rule = make_rule(intent=intent, source_path=str(real_lots_path), steps=work,
                      options={"fill_missing": "median", "outlier_method": "none",
                               "drop_duplicates": True})
     rule["output"] = {"formats": ["csv"], "report": False}
     res = rx.execute_rule(rule, base_output=str(tmp_path / ("real_" + alias)))
     frame = pd.read_csv(res["result_csv"], encoding="utf-8-sig")
+    source = pd.read_csv(real_lots_path, encoding="utf-8-sig").drop_duplicates()
+    source = source[source[filter_col] == filter_val]
+    total = len(source)
+    hit = int(source["成交价(元)"].notna().sum())
+    miss = total - hit
     row = frame.iloc[0]
     assert (int(row["成交数"]), int(row["未成交数"]), int(row["总数"])) == (hit, miss, total)
-    assert row[alias] == rate
+    expected_rate = round((miss if alias == "未成交率" else hit) / total * 100, 4)
+    assert row[alias] == expected_rate
     assert res["task"]["task_type"] == "proportion"

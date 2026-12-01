@@ -13,6 +13,7 @@ from ops.constants import (
     AGG_TOPN_MODES, CORR_METHODS, HAVING_OPERATORS, as_list,
 )
 from ops.errors import RuleValidationError
+from ops.frame_ops import _join_keys, _temporary_name
 from ops.primitives import as_cols, numeric
 from ops.registry import OpSpec, ParamSpec, register_op
 
@@ -173,12 +174,14 @@ def _set_join(
     for col in right_on:
         if col not in right.columns:
             raise RuleValidationError([f"集合关联右表列不存在：{col}"])
-    # 右表按键去重，避免一对多造成行数膨胀
-    keys = right[right_on].drop_duplicates()
-    marker = "__matched__"
-    merged = df.merge(
+    # 归一键只存在于副本；空键永不匹配，右表按键去重避免一对多膨胀。
+    left, temp_left = _join_keys(df, left_on, [f"__dc_set_left_{i}" for i in range(len(left_on))])
+    keys, temp_right = _join_keys(right, right_on, [f"__dc_set_right_{i}" for i in range(len(right_on))])
+    keys = keys.dropna(subset=temp_right).drop_duplicates(subset=temp_right)
+    marker = _temporary_name("__dc_matched__", set(df.columns) | set(right.columns))
+    merged = left.merge(
         keys.assign(**{marker: True}), how="left",
-        left_on=left_on, right_on=right_on, suffixes=("", "_右表"),
+        left_on=temp_left, right_on=temp_right, suffixes=("", "_右表"),
     )
     matched = merged[marker].fillna(False).astype(bool)
     out = merged.loc[matched if kind == "semi" else ~matched].copy()

@@ -102,7 +102,7 @@
       addHidden(form, el.name, el.value || "");
     });
   }
-  function submitWith(action, fields) {
+  function submitWith(action, fields, fileState) {
     var form = document.createElement("form");
     form.method = "post";
     form.action = action;
@@ -110,14 +110,25 @@
     seedFromSsr(form, action);
     Object.keys(fields || {}).forEach(function (key) {
       var v = fields[key];
-      qa('[name="' + key + '"]', form).forEach(function (el) {
-        if (el.type !== "file") { form.removeChild(el); }
-      });
+      qa('[name="' + key + '"]', form).forEach(function (el) { form.removeChild(el); });
       if (v === undefined || v === null) { return; }
       var values = Array.isArray(v) ? v : [v];
       if (!values.length) { values = [""]; }
       values.forEach(function (item) { addHidden(form, key, item); });
     });
+    if (fileState) {
+      qa('input[type="file"]', form).forEach(function (el) { form.removeChild(el); });
+      var fd = new FormData(form);
+      (fileState.doc_files || []).forEach(function (file) { fd.append("doc_files", file); });
+      return fetch(action, { method: "POST", body: fd, credentials: "same-origin" })
+        .then(function (res) {
+          return res.text().then(function (htmlText) {
+            document.open();
+            document.write(htmlText);
+            document.close();
+          });
+        });
+    }
     document.body.appendChild(form);
     form.submit();
   }
@@ -297,6 +308,7 @@
       var ecoEl = q('[name="eco"]', form);
       var state = reactive({
         doc_path: val("doc_path", form), local_doc: val("local_doc", form),
+        doc_files: [], source_mode: "upload",
         schema_text: val("schema_text", form),
         mode: (checked("mode", form)[0] || "sync"),
         eco: !!(ecoEl && ecoEl.checked),
@@ -312,18 +324,21 @@
         var h2 = q("h2", card);
         if (h2 && h2.textContent.trim().indexOf("抽取结果") >= 0) { resultHtml = card.innerHTML; }
       });
+      function selectFiles(event) {
+        state.doc_files = Array.prototype.slice.call((event.target && event.target.files) || []);
+      }
       function submit() {
-        submitWith("/extract", {
-          schema_text: state.schema_text, doc_path: state.doc_path,
+        return submitWith("/extract", {
+          schema_text: state.schema_text, doc_path: state.source_mode === "server" ? state.doc_path : "",
           local_doc: state.local_doc, mode: state.mode,
           eco: state.eco ? "1" : "", eco_window: state.eco_window,
           eco_max_snippets: state.eco_max_snippets, eco_max_chars: state.eco_max_chars,
           workers: state.workers, export_formats: state.export_formats,
-        });
+        }, state);
       }
       return {
         state: state, errors: errors, resultHtml: resultHtml,
-        contract: multiHtml(".contract"), submit: submit,
+        contract: multiHtml(".contract"), submit: submit, selectFiles: selectFiles,
         exportOptions: ["csv", "xlsx", "json"],
       };
     },
@@ -336,7 +351,19 @@
       '<n-card size="small" title="文档输入" :bordered="true">',
       '<AlertBox v-if="errors" type="error" title="抽取失败" :html="errors"/>',
       '<n-form label-placement="top" size="small">',
-      '<n-form-item label="文档路径"><n-input v-model:value="state.doc_path" placeholder="_doc_samples/contract.txt"/></n-form-item>',
+      '<n-form-item label="输入方式"><n-radio-group v-model:value="state.source_mode" size="small">',
+      '<n-radio-button value="upload">上传文件</n-radio-button><n-radio-button value="server">服务器已有文件</n-radio-button>',
+      '</n-radio-group></n-form-item>',
+      '<n-form-item v-if="state.source_mode === \'upload\'" label="选择文档文件（可多选）">',
+      '<input type="file" name="doc_files" multiple @change="selectFiles" accept=".txt,.md,.csv,.json,.pdf,.docx,.png,.jpg,.jpeg,.webp"/>',
+      '<div class="dc-v-hint">已选择 {{ state.doc_files.length }} 个文件</div></n-form-item>',
+      '<n-form-item v-if="state.source_mode === \'server\'" label="文档路径"><n-input v-model:value="state.doc_path" placeholder="_doc_samples/contract.txt"/></n-form-item>',
+      '<n-form-item label="本地文档路径（可选，与上传叠加）"><n-input v-model:value="state.local_doc" placeholder="uploads/docs/contract.txt"/></n-form-item>',
+      '<n-form-item label="节能模式"><n-checkbox v-model:checked="state.eco">启用节能模式（语义定位 + 滑动窗口）</n-checkbox></n-form-item>',
+      '<n-form-item v-if="state.eco" label="窗口字符数 N"><n-input-number v-model:value="state.eco_window" :min="20" :max="2000" size="small"/></n-form-item>',
+      '<n-form-item v-if="state.eco" label="最多片段数"><n-input-number v-model:value="state.eco_max_snippets" :min="1" :max="200" size="small"/></n-form-item>',
+      '<n-form-item v-if="state.eco" label="送入字符上限"><n-input-number v-model:value="state.eco_max_chars" :min="200" :max="30000" size="small"/></n-form-item>',
+      '<n-form-item v-if="state.eco" label="批量并发数"><n-input-number v-model:value="state.workers" :min="1" :max="8" size="small"/></n-form-item>',
       '<n-form-item label="字段定义 Schema"><n-input v-model:value="state.schema_text" type="textarea" :rows="7" class="dc-v-code"/></n-form-item>',
       '<n-form-item label="导出格式"><n-checkbox-group v-model:value="state.export_formats"><n-space>',
       '<n-checkbox v-for="f in exportOptions" :key="f" :value="f">{{ f.toUpperCase() }}</n-checkbox>',
@@ -417,7 +444,7 @@
       app.config.globalProperties.theme = themeOverrides;
       var comps = {
         NConfigProvider: U.NConfigProvider, NCard: U.NCard, NAlert: U.NAlert,
-        NButton: U.NButton, NInput: U.NInput, NSelect: U.NSelect,
+        NButton: U.NButton, NInput: U.NInput, NInputNumber: U.NInputNumber, NSelect: U.NSelect,
         NCheckbox: U.NCheckbox, NCheckboxGroup: U.NCheckboxGroup,
         NRadioGroup: U.NRadioGroup, NRadioButton: U.NRadioButton,
         NSteps: U.NSteps, NStep: U.NStep, NTag: U.NTag, NSpace: U.NSpace,

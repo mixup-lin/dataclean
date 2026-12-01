@@ -236,7 +236,7 @@ def _validate_category_map(step, known, tag, errors) -> None:
 # dedupe_fuzzy
 # ------------------------------------------------------------
 def _norm_key(value: Any) -> str:
-    if value is None or (isinstance(value, float) and pd.isna(value)):
+    if value is None or pd.isna(value):
         return ""
     text = unicodedata.normalize("NFKC", str(value))
     text = _ZERO_WIDTH_RE.sub("", text)
@@ -255,8 +255,16 @@ def apply_dedupe_fuzzy(
             raise RuleValidationError([f"dedupe_fuzzy 列不存在：{col}"])
     keep = str(step.get("keep") or "first")
     similarity = step.get("similarity")
-    keys = df[cols].astype(str).agg("|".join, axis=1) if len(cols) > 1 else df[cols[0]]
-    keys = keys.map(_norm_key)
+    # 多列键逐值归一化后再拼接：pd.NA / None 必须转成空串，否则 `"|".join`
+    # 会因 NAType 直接崩溃；单列继续走同一个归一化入口。
+    if len(cols) > 1:
+        def _composite_key(row: Any) -> str:
+            parts = [_norm_key(v) for v in row]
+            # 全空组合键与单列空键同义：不能证明业务相同，必须全部保留。
+            return "" if not any(parts) else "|".join(parts)
+        keys = df[cols].apply(_composite_key, axis=1)
+    else:
+        keys = df[cols[0]].map(_norm_key)
     if similarity is not None:
         threshold = float(similarity)
         if not 0 < threshold <= 1:
@@ -288,10 +296,10 @@ def apply_dedupe_fuzzy(
                 canonical.append(key)
         keys = keys.map(groups)
     before = len(df)
-    frame = df.assign(_dedupe_key=keys.values).drop_duplicates(
-        subset=["_dedupe_key"], keep=keep
-    ).drop(columns=["_dedupe_key"])
-    return frame, f"模糊去重 {','.join(cols)}（删除 {before - len(frame)} 行）"
+    # 空键无法证明业务相同，保留所有空键行；同时完全不创建临时列。
+    keep_mask = ~keys.duplicated(keep=keep) | keys.eq("")
+    frame = df.loc[keep_mask].copy()
+    return frame, f"模糊去重 {','.join(cols)}（删除 {before - len(frame)} 行；空键保留）"
 
 
 def _fuzzy_refs(step: Dict[str, Any]) -> List[str]:

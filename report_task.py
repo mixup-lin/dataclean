@@ -117,17 +117,24 @@ def _cell(value: Any) -> str:
     return _esc(str(value))
 
 
-def _table_html(frame: Optional[pd.DataFrame], limit: int = MAX_REPORT_ROWS) -> str:
+def _table_html(
+    frame: Optional[pd.DataFrame], limit: int = MAX_REPORT_ROWS,
+    total_rows: Optional[int] = None,
+) -> str:
     if not isinstance(frame, pd.DataFrame) or frame.empty:
         return '<div class="alert info">本次任务没有可展示的表格数据。</div>'
+    total = len(frame) if total_rows is None else int(total_rows)
     head = "".join(f"<th>{_esc(c)}</th>" for c in frame.columns[:24])
     rows = []
     for values in frame.head(limit).itertuples(index=False, name=None):
         cells = "".join(f"<td>{_cell(v)}</td>" for v in values[:24])
         rows.append(f"<tr>{cells}</tr>")
+    notice = (f'<p class="hint">共 {_fmt_num(total)} 行，'
+              f'此处展示前 {min(limit, total)} 行（已截断）。</p>') if total > limit else ""
     return (
         '<div class="table-scroll"><table class="data-table"><thead><tr>'
         + head + "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>"
+        + notice
     )
 
 
@@ -140,20 +147,23 @@ def _aux_html(tables: List[Dict[str, Any]]) -> str:
         blocks.append(
             f'<div class="card"><h2>{_esc(entry.get("name", "附表"))}</h2>'
             f'<p class="hint">{_esc(entry.get("note", "附表"))}，最多展示 '
-            f"{MAX_REPORT_ROWS} 行。</p>{_table_html(frame)}</div>"
+            f"{MAX_REPORT_ROWS} 行。</p>{_table_html(frame, total_rows=entry.get('total_rows'))}</div>"
         )
     return "".join(blocks)
 
 
 def _appendix(
     frame: pd.DataFrame,
+    profile: TaskProfile,
     clean_report: Dict[str, Any],
     step_logs: Optional[List[Dict[str, Any]]],
 ) -> str:
-    rows, cols = len(frame), len(frame.columns)
+    quality = getattr(profile, "quality_full", {}) or {}
+    rows = int(quality.get("total_rows", len(frame)))
+    cols = int(quality.get("total_cols", len(frame.columns)))
     cells = max(rows * max(cols, 1), 1)
-    missing = int(frame.isna().sum().sum())
-    duplicates = int(clean_report.get("duplicates_removed", 0))
+    missing = int(quality.get("missing_cells", frame.isna().sum().sum()))
+    duplicates = int(quality.get("duplicate_rows", clean_report.get("duplicates_removed", 0)))
     outliers = int(clean_report.get("outliers", {}).get("count", 0) or 0)
     items = [
         ("结果规模", f"{_fmt_num(rows)} 行 × {cols} 列"),
@@ -319,7 +329,7 @@ def render_sections(
     aux = _aux_html(profile.tables[1:])
     if aux:
         blocks_html.append(_section("附表", aux, "维度与关联等补充结果"))
-    appendix = _appendix(frame, clean_report, step_logs)
+    appendix = _appendix(frame, profile, clean_report, step_logs)
     blocks_html.append(
         '<details class="fold"><summary>附录 · 数据质量与清洗说明（点击展开）</summary>'
         f"<div>{appendix}</div></details>"
@@ -364,7 +374,7 @@ def render_task_report(
         ("任务类型", label),
         ("原始需求", intent),
         ("数据源", source_text),
-        ("结果规模", f"{_fmt_num(len(frame))} 行 × {len(frame.columns)} 列"),
+        ("结果规模", f"{_fmt_num(profile.total_rows)} 行 × {profile.total_cols} 列"),
         ("算子数量", f"{len(rule.get('steps') or [])} 个"),
         ("生成时间", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
     ]

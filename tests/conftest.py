@@ -14,7 +14,6 @@
 """
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 from typing import Any, Dict
 
@@ -24,27 +23,21 @@ import rules
 from tests.harness_common import extract_rule_json
 
 _ROOT = Path(__file__).resolve().parents[1]
-_LOTS = _ROOT / "lots.csv"
-_LOTS_TEMPLATE = Path(__file__).resolve().parent / "fixtures" / "lots_template.csv"
 
 
-@pytest.fixture(scope="session", autouse=True)
-def ensure_lots_sample():
-    """干净环境（含 CI）无 lots.csv 时，用去敏小样本临时补齐。
+@pytest.fixture(scope="session")
+def lots_small_path() -> Path:
+    """返回仓库内确定性 320 行业务样本，不读取或创建根目录 lots.csv。"""
+    return Path(__file__).resolve().parent / "fixtures" / "lots_small.csv"
 
-    大量历史测试以相对路径 ``lots.csv`` 为默认数据源；真实业务数据属于
-    本地敏感文件且被 gitignore，不能提交。这里仅在文件缺失时复制模板，
-    会话结束后删除；若用户本地已有真实数据则不触碰。
-    """
-    created = False
-    if not _LOTS.exists():
-        shutil.copyfile(_LOTS_TEMPLATE, _LOTS)
-        created = True
-    try:
-        yield
-    finally:
-        if created and _LOTS.exists():
-            _LOTS.unlink()
+
+@pytest.fixture(scope="session")
+def real_lots_path() -> Path:
+    """返回可选的真实业务数据；缺失时仅显式使用的回归用例跳过。"""
+    path = _ROOT / "lots.csv"
+    if not path.exists():
+        pytest.skip("需要仓库根目录真实 lots.csv，离线基线不依赖该文件")
+    return path
 
 
 def extract_rule_from_plan_body(body: str) -> Dict[str, Any]:

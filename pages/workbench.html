@@ -49,7 +49,7 @@
           <label class="field"><span>SQLite 只读查询（可选，覆盖表名）</span>
             <input type="text" name="sqlite_query" value="{{SQLITE_QUERY}}" placeholder="SELECT * FROM lots WHERE 市 = '福州'"></label>
         </div>
-        <label class="field"><span>或上传主表文件（CSV / TSV / JSON / Excel / SQLite，≤20MB）</span>
+        <label class="field"><span>或上传主表文件（CSV / TSV / JSON / Excel / SQLite，{{UPLOAD_HINT}}）</span>
           <input type="file" name="source_file" accept=".csv,.tsv,.txt,.json,.xlsx,.xls,.db,.sqlite,.sqlite3">
         </label>
 

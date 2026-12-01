@@ -20,7 +20,6 @@ import pytest
 from tests.provider_fixture import FixtureProvider, make_rule
 
 ROOT = Path(__file__).resolve().parents[1]
-DATA = ROOT / "lots.csv"
 PY = sys.executable
 
 
@@ -36,18 +35,18 @@ def _cli_env():
     return env
 
 
-def test_explicit_rule_generation_uses_injected_rule():
+def test_explicit_rule_generation_uses_injected_rule(lots_small_path):
     from rules import assert_valid_rule, generate_rules_legacy as generate_rules
 
     intent = "中位数填充缺失值，剔除常数列，导出 csv"
     cols = ["起拍价(元)", "成交价(元)", "状态"]
     rule = make_rule(
-        intent=intent, source_path=str(DATA),
+        intent=intent, source_path=str(lots_small_path),
         options={"fill_missing": "median", "drop_constant_cols": True},
         output={"formats": ["csv"], "report": True},
     )
     generated, meta = generate_rules(
-        intent, {"path": str(DATA), "format": "csv"}, cols,
+        intent, {"path": str(lots_small_path), "format": "csv"}, cols,
         _provider(rule),
     )
     assert meta["mode"] == "offline"
@@ -89,11 +88,11 @@ def test_reconcile_drops_unknown_columns():
     assert warnings
 
 
-def test_execute_rule_with_real_csv(tmp_path):
+def test_execute_rule_with_small_csv(tmp_path, lots_small_path):
     from rule_executor import execute_rule
 
     rule = make_rule(
-        source_path=str(DATA),
+        source_path=str(lots_small_path),
         options={
             "fill_missing": "median", "drop_constant_cols": True,
             "outlier_method": "none", "max_charts": 2,
@@ -172,7 +171,7 @@ def test_extract_text_and_image_use_explicit_provider(tmp_path):
     assert "合同编号" in vresult["fields"]
 
 
-def test_no_credentials_fails_loudly_instead_of_guessing(monkeypatch):
+def test_no_credentials_fails_loudly_instead_of_guessing(monkeypatch, lots_small_path):
     """移除 Mock 后，无凭据 + 无显式规则必须明确报错，不能悄悄编规则。"""
     import llm_provider
     from rules import generate_rules_legacy as generate_rules
@@ -182,13 +181,13 @@ def test_no_credentials_fails_loudly_instead_of_guessing(monkeypatch):
     monkeypatch.setattr(llm_provider, "load_dotenv", lambda *a, **kw: None)
     with pytest.raises(llm_provider.LLMError) as exc:
         generate_rules(
-            "按小区统计条数", {"path": str(DATA), "format": "csv"}, ["小区"],
+            "按小区统计条数", {"path": str(lots_small_path), "format": "csv"}, ["小区"],
         )
     assert "LLM_API_KEY" in str(exc.value)
     assert "规则 JSON" in str(exc.value)
 
 
-def test_legacy_cli_still_works(tmp_path):
+def test_legacy_cli_still_works(tmp_path, lots_small_path):
     env = _cli_env()
 
     def run(args):
@@ -203,7 +202,7 @@ def test_legacy_cli_still_works(tmp_path):
     assert p.returncode == 0 and "1.0.0" in p.stdout
     p = run([])
     assert p.returncode == 2
-    p = run(["lots.csv", "-f", "csv", "-o", str(tmp_path / "legacy")])
+    p = run([str(lots_small_path), "-f", "csv", "-o", str(tmp_path / "legacy")])
     assert p.returncode == 0, p.stdout + p.stderr
     reports = list((tmp_path / "legacy").glob("quality_report_*.html"))
     assert reports and reports[0].stat().st_size > 1000
@@ -214,17 +213,17 @@ def test_legacy_cli_still_works(tmp_path):
     assert not re.search(r"(?<![\w\"-])-?\d+(?:\.\d+)?e[+-]\d+", html, re.I)
 
 
-def test_new_cli_rule_file_offline(tmp_path):
+def test_new_cli_rule_file_offline(tmp_path, lots_small_path):
     """离线入口改为 --rule-file：无需 LLM、无需 Mock 模板。"""
     env = _cli_env()
     rule_path = tmp_path / "rule.json"
     rule_path.write_text(
-        json.dumps(make_rule(source_path="lots.csv", output={"formats": ["csv"], "report": False}),
+        json.dumps(make_rule(source_path=str(lots_small_path), output={"formats": ["csv"], "report": False}),
                    ensure_ascii=False),
         encoding="utf-8",
     )
     p = subprocess.run(
-        [PY, "etl_pipeline.py", "nl", "离线规则校验", "--source", "lots.csv",
+        [PY, "etl_pipeline.py", "nl", "离线规则校验", "--source", str(lots_small_path),
          "--rule-file", str(rule_path), "--rules-only"],
         cwd=str(ROOT), env=env,
         capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -237,7 +236,7 @@ def test_new_cli_rule_file_offline(tmp_path):
 GROUP_INTENT = "按小区分组，统计每个小区有几条数据"
 
 
-def _group_rule(extra_options=None, with_steps=True):
+def _group_rule(source_path, extra_options=None, with_steps=True):
     steps = [
         {"op": "filter", "column": "成交价(元)", "operator": "gt", "value": 0},
         {"op": "aggregate", "by": "小区", "column": "成交价(元)",
@@ -249,7 +248,7 @@ def _group_rule(extra_options=None, with_steps=True):
     if not with_steps:
         options.update({"group_by": "小区", "agg_funcs": ["count", "mean", "sum"]})
     return make_rule(
-        intent=GROUP_INTENT, source_path=str(DATA),
+        intent=GROUP_INTENT, source_path=str(source_path),
         options=options, steps=steps if with_steps else [],
     )
 
@@ -262,10 +261,11 @@ def _result_rows(tmp_path, summary):
         return list(csv.reader(fh))
 
 
-def test_group_count_intent_offline_flow(tmp_path):
+def test_group_count_intent_offline_flow(tmp_path, lots_small_path):
+    import pandas as pd
     from rule_executor import execute_rule
 
-    rule = _group_rule()
+    rule = _group_rule(lots_small_path)
     ops = [s["op"] for s in rule["steps"]]
     assert "filter" in ops and "aggregate" in ops
     assert rule["steps"][0]["column"] == "成交价(元)"
@@ -273,14 +273,16 @@ def test_group_count_intent_offline_flow(tmp_path):
     assert rule["steps"][-1]["func"] == "count"
 
     summary = execute_rule(rule, base_output=str(tmp_path))
-    assert 1000 < summary["rows"] < 2645
+    source = pd.read_csv(lots_small_path, encoding="utf-8-sig")
+    assert 1 < summary["rows"] <= source["小区"].nunique()
     assert summary["columns"] == 2
     assert not summary["safety_warnings"]
 
     rows = _result_rows(tmp_path, summary)
     assert rows[0] == ["小区", "条数"]
-    # 过滤必须基于原始成交价：缺失被填充成中位数时会错误地保留 19954 行
-    assert sum(int(r[1]) for r in rows[1:]) == 7702
+    # 过滤必须基于原始成交价，不能被缺失填充后的中位数污染。
+    expected = int((source["成交价(元)"] > 0).sum())
+    assert sum(int(r[1]) for r in rows[1:]) == expected
 
     html = (tmp_path / summary["run_id"] / summary["report_name"]).read_text(
         encoding="utf-8"
@@ -289,10 +291,15 @@ def test_group_count_intent_offline_flow(tmp_path):
     assert "处理结果" in html and "条数" in html
 
 
-def test_drop_fill_safety_and_filter_column_protection(tmp_path):
+def test_drop_fill_safety_and_filter_column_protection(tmp_path, lots_small_path, monkeypatch):
+    import pandas as pd
+    import rule_executor as executor
     from rule_executor import execute_rule
 
-    rule = _group_rule(extra_options={
+    # 固定样本未必因删除缺失行触发 10% 骤降；提高判定阈值稳定覆盖回退告警。
+    monkeypatch.setattr(executor, "CLEANING_FALLBACK_MIN_RATIO", 1.1)
+
+    rule = _group_rule(lots_small_path, extra_options={
         "fill_missing": "drop", "allow_cleaning_fallback": True,
     })
     summary = execute_rule(rule, base_output=str(tmp_path))
@@ -300,13 +307,14 @@ def test_drop_fill_safety_and_filter_column_protection(tmp_path):
     assert summary["safety_warnings"]
     rows = _result_rows(tmp_path, summary)
     assert rows[0] == ["小区", "条数"]
-    assert sum(int(r[1]) for r in rows[1:]) == 7702
+    expected = int((pd.read_csv(lots_small_path, encoding="utf-8-sig")["成交价(元)"] > 0).sum())
+    assert sum(int(r[1]) for r in rows[1:]) == expected
 
 
-def test_report_grouped_table_is_bounded(tmp_path):
+def test_report_grouped_table_is_bounded(tmp_path, lots_small_path):
     from rule_executor import execute_rule
 
-    rule = _group_rule(with_steps=False)
+    rule = _group_rule(lots_small_path, with_steps=False)
     summary = execute_rule(rule, base_output=str(tmp_path))
     html = (tmp_path / summary["run_id"] / summary["report_name"]).read_text(
         encoding="utf-8"

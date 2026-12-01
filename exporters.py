@@ -171,7 +171,12 @@ def export_dataframe(
     让一次执行即可拿到「主结果 + 附表 + 关联统计」的完整工作簿。
     """
     out: List[Artifact] = []
+    unknown = [f for f in dict.fromkeys(formats) if f not in ("csv", "xlsx", "json")]
+    if unknown:
+        raise ValueError(f"不支持的导出格式：{unknown}，可选 csv/xlsx/json")
     requested = [f for f in dict.fromkeys(formats) if f in ("csv", "xlsx", "json")]
+    if not requested:
+        return out
     last_error: Optional[Exception] = None
     for fmt in dict.fromkeys(formats):
         if fmt not in ("csv", "xlsx", "json"):
@@ -540,7 +545,11 @@ def read_page(
         total = _csv_total_rows(csv_path)
     except (OSError, pd.errors.ParserError, ValueError) as exc:
         LOGGER.warning("结果分页读取失败: %s", type(exc).__name__)
-        return {"columns": [], "rows": [], "total": 0, "page": page}
+        return {
+            "columns": [], "rows": [], "total": 0, "page": page,
+            "page_size": page_size, "pages": 0, "missing": True,
+            "error": f"结果文件缺失或无法读取：{type(exc).__name__}: {exc}",
+        }
     columns = [str(c) for c in chunk.columns]
     rows = [
         {c: _fmt_num_value(chunk.iloc[i][c], _fmt_num) for c in columns}
@@ -563,7 +572,7 @@ def _fmt_num_value(value: str, fmt: Any) -> str:
     try:
         num = float(value)
         if not math.isfinite(num):
-            return str(value)
+            return "—"
         return fmt(num)
     except (TypeError, ValueError):
         return str(value)

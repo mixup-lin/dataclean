@@ -371,10 +371,12 @@ def build_plan(
     """
     goal = goal if goal in GOAL_LABELS else "report"
     frame = ctx.main_frame()
-    # 规模取主结果与原始帧的较大者，避免画像截断 200 行导致规模误判
-    if isinstance(ctx.frame, pd.DataFrame) and len(ctx.frame) > len(frame):
-        frame = ctx.frame
-    scale = _data_scale(frame)
+    # 规模使用全量统计，展示帧的 head(200) 不参与判定。
+    profile = getattr(ctx, "profile", None)
+    total_rows = getattr(profile, "total_rows", len(frame))
+    total_cols = getattr(profile, "total_cols", len(frame.columns))
+    scale = _data_scale(pd.DataFrame(index=range(total_rows),
+                                    columns=range(total_cols)))
     scenario, reasons = detect_scenario(ctx)
 
     # 显式场景模板覆盖
@@ -404,9 +406,9 @@ def build_plan(
         reasons.append("演示目标 + 大规模结果：表格行数收紧，图表仅用聚合小数据")
 
     if scale == SCALE_LARGE:
-        reasons.append(f"结果规模 {len(frame)} 行 × {len(frame.columns)} 列，表格行数上限收紧")
+        reasons.append(f"结果规模 {total_rows} 行 × {total_cols} 列，表格行数上限收紧")
     elif scale == SCALE_SMALL:
-        reasons.append(f"结果规模较小（{len(frame)} 行），保留完整明细")
+        reasons.append(f"结果规模较小（{total_rows} 行），保留完整明细")
 
     # 空载荷块剪枝：无图表则去掉 chart 块，无 join 统计则去掉 join 块
     pruned: List[BlockSpec] = []
@@ -517,9 +519,13 @@ def _cell(value: Any) -> str:
     return esc(str(value))
 
 
-def _table_html(frame: pd.DataFrame, max_rows: int, max_cols: int) -> str:
+def _table_html(
+    frame: pd.DataFrame, max_rows: int, max_cols: int,
+    total_rows: Optional[int] = None,
+) -> str:
     if not isinstance(frame, pd.DataFrame) or frame.empty:
         return '<div class="alert info">本次任务没有可展示的表格数据。</div>'
+    total = len(frame) if total_rows is None else int(total_rows)
     cols = list(frame.columns)[:max_cols]
     head = "".join(f"<th>{esc(c)}</th>" for c in cols)
     rows: List[str] = []
@@ -527,9 +533,9 @@ def _table_html(frame: pd.DataFrame, max_rows: int, max_cols: int) -> str:
         cells = "".join(f"<td>{_cell(v)}</td>" for v in values[:max_cols])
         rows.append(f"<tr>{cells}</tr>")
     truncated = ""
-    if len(frame) > max_rows:
-        truncated = (f'<p class="hint">共 {fmt_num(len(frame))} 行，'
-                     f"此处展示前 {max_rows} 行。</p>")
+    if total > max_rows:
+        truncated = (f'<p class="hint">共 {fmt_num(total)} 行，'
+                     f"此处展示前 {max_rows} 行（已截断）。</p>")
     return (
         '<div class="table-scroll"><table class="data-table"><thead><tr>'
         + head + "</tr></thead><tbody>" + "".join(rows)
@@ -581,8 +587,10 @@ def _render_chart(block: BlockSpec, ctx: DisplayContext) -> str:
 @register_block("table")
 def _render_table(block: BlockSpec, ctx: DisplayContext) -> str:
     frame = ctx.main_frame()
+    entry = ctx.tables[0] if ctx.tables else {}
+    total = entry.get("total_rows", getattr(ctx.profile, "total_rows", len(frame)))
     return _table_html(frame, block.config.get("max_rows", 50),
-                       block.config.get("max_cols", 24))
+                       block.config.get("max_cols", 24), total_rows=total)
 
 
 @register_block("join")
@@ -619,10 +627,12 @@ def _render_note(block: BlockSpec, ctx: DisplayContext) -> str:
 @register_block("quality")
 def _render_quality(block: BlockSpec, ctx: DisplayContext) -> str:
     frame = ctx.main_frame()
-    rows, cols = len(frame), len(frame.columns)
+    quality = getattr(ctx.profile, "quality_full", {}) or {}
+    rows = int(quality.get("total_rows", len(frame)))
+    cols = int(quality.get("total_cols", len(frame.columns)))
     cells = max(rows * max(cols, 1), 1)
-    missing = int(frame.isna().sum().sum()) if isinstance(frame, pd.DataFrame) else 0
-    duplicates = int(ctx.clean_report.get("duplicates_removed", 0))
+    missing = int(quality.get("missing_cells", frame.isna().sum().sum()))
+    duplicates = int(quality.get("duplicate_rows", ctx.clean_report.get("duplicates_removed", 0)))
     outliers = int(ctx.clean_report.get("outliers", {}).get("count", 0) or 0)
     items = [
         ("结果规模", f"{fmt_num(rows)} 行 × {cols} 列"),

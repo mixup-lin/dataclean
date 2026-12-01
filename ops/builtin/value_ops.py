@@ -116,12 +116,14 @@ def apply_string(df, step, frames=None, ctx=None):
     elif action == "pad":
         out = text.str.zfill(int(step.get("width", 6)))
     elif action == "cat":
-        out = str(step.get("prefix", "")) + text.fillna("") + str(step.get("suffix", ""))
+        if bool(step.get("fill_na", False)):
+            text = text.fillna("")
+        out = str(step.get("prefix", "")) + text + str(step.get("suffix", ""))
     else:
         raise RuleValidationError([f"未知字符串动作：{action}"])
     frame = df.copy()
-    frame[into] = pd.Series(out, index=frame.index).fillna("")
-    return frame, f"文本 {action} → {into}"
+    frame[into] = pd.Series(out, index=frame.index).astype("string")
+    return frame, f"文本 {action} → {into}（默认保留缺失值）"
 
 
 def apply_replace(df, step, frames=None, ctx=None):
@@ -171,12 +173,15 @@ def apply_concat(df, step, frames=None, ctx=None):
         raise RuleValidationError(["concat 至少需要两个存在的列"])
     into = step.get("into") or "_".join(cols)
     sep = str(step.get("sep", "-"))
-    out = df[cols[0]].astype("string").fillna("")
+    fill_na = bool(step.get("fill_na", False))
+    out = df[cols[0]].astype("string")
     for col in cols[1:]:
-        out = out + sep + df[col].astype("string").fillna("")
+        out = out + sep + df[col].astype("string")
+    if fill_na:
+        out = out.fillna("")
     frame = df.copy()
-    frame[into] = out
-    return frame, f"合并 {len(cols)} 列 → {into}"
+    frame[into] = out.astype("string")
+    return frame, f"合并 {len(cols)} 列 → {into}（缺失值{'已填充' if fill_na else '保留'}）"
 
 
 def _bucket_series(dt: pd.Series, parts: Sequence[str]) -> Optional[pd.Series]:
@@ -583,6 +588,8 @@ def _validate_string(step, known, tag, errors):
         errors.append(f"{tag}.pattern 必须提供字符串")
     if step.get("action") == "slice" and not isinstance(step.get("start"), int):
         errors.append(f"{tag}.start 必须提供整数")
+    if "fill_na" in step and not isinstance(step["fill_na"], bool):
+        errors.append(f"{tag}.fill_na 必须是布尔值")
 
 
 def _validate_date_part(step, known, tag, errors):
@@ -660,8 +667,9 @@ register_op(OpSpec(
 register_op(OpSpec(
     name="string", layer=1, role="transform", execute=apply_string, validate=_validate_string,
     params=(ParamSpec("column", str, required=True, column=True),
-            ParamSpec("action", str, required=True, enum=STRING_ACTIONS)),
-    outputs=_out_string, summary="字符串变换",
+            ParamSpec("action", str, required=True, enum=STRING_ACTIONS),
+            ParamSpec("fill_na", bool, default=False)),
+    outputs=_out_string, summary="字符串变换（默认保留缺失值；cat 可显式 fill_na）",
     prompt_example={"op": "string", "column": "<列>", "action": "strip", "into": "<新列>"},
 ))
 register_op(OpSpec(
@@ -673,8 +681,9 @@ register_op(OpSpec(
 ))
 register_op(OpSpec(
     name="concat", layer=1, role="transform", execute=apply_concat,
-    params=(ParamSpec("columns", list, required=True, column=True, multi=True),),
-    outputs=_out_concat, summary="拼接多列为新列",
+    params=(ParamSpec("columns", list, required=True, column=True, multi=True),
+            ParamSpec("fill_na", bool, default=False)),
+    outputs=_out_concat, summary="拼接多列为新列（默认保留缺失值，fill_na 可填空串）",
     prompt_example={"op": "concat", "columns": ["<列1>", "<列2>"], "sep": "-", "into": "<新列>"},
 ))
 register_op(OpSpec(

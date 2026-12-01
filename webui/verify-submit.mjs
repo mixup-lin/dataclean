@@ -13,6 +13,7 @@ const bundle = readFileSync(path.join(root, "static/vendor/naive-vue.js"), "utf8
 const app = readFileSync(path.join(root, "static/vendor/app.js"), "utf8");
 const pages = JSON.parse(execFileSync("python", [path.join(here, "dump-pages.py")], {
   encoding: "utf8", cwd: root, maxBuffer: 20 * 1024 * 1024,
+  env: { ...process.env, PYTHONIOENCODING: "utf-8" },
 }));
 
 const vc = new VirtualConsole();
@@ -148,34 +149,55 @@ const extractDom = new JSDOM(pages["/extract"], {
 const ew = extractDom.window;
 const extractForm = ew.document.querySelector('form[action="/extract"]');
 if (extractForm) { expectedFields["/extract"] = submittedNames(extractForm); }
+const ssrExtractReady = !!extractForm &&
+  !!extractForm.querySelector('input[type="file"][name="doc_files"][multiple]') &&
+  !!extractForm.querySelector('input[name="csrf_token"]');
 // 模拟服务端回填「异步」，验证 Vue 状态读取的是 checked 的 radio。
 Array.from(ew.document.querySelectorAll('[name="mode"]')).forEach((r) => {
   r.checked = r.value === "async";
 });
 const extractSubmits = [];
-ew.HTMLFormElement.prototype.submit = function () {
-  const fields = {};
-  Array.from(this.elements).forEach((el) => {
-    if (el.name) { fields[el.name] = el.value; }
-  });
-  extractSubmits.push({ action: this.action, names: submittedNames(this), fields });
+ew.fetch = async (url, options) => {
+  extractSubmits.push({ action: url, options });
+  return { text: async () => "<!doctype html><html><body>ok</body></html>" };
 };
 ew.eval(bundle);
 ew.eval(app);
 ew.document.dispatchEvent(new ew.Event("DOMContentLoaded", { bubbles: true }));
 await new Promise((r) => setTimeout(r, 250));
+const fileInput = ew.document.querySelector('#dc-vue-root input[type="file"][name="doc_files"]');
+check("Vue doc_files 上传控件", !!fileInput && fileInput.multiple);
+if (fileInput) {
+  Object.defineProperty(fileInput, "files", { configurable: true, value: [
+    new ew.File(["合同甲"], "a.txt", { type: "text/plain" }),
+    new ew.File(["合同乙"], "b.txt", { type: "text/plain" }),
+  ] });
+  fileInput.dispatchEvent(new ew.Event("change", { bubbles: true }));
+}
+await new Promise((r) => setTimeout(r, 50));
+const ecoInput = Array.from(ew.document.querySelectorAll('#dc-vue-root [role="checkbox"], #dc-vue-root input[type="checkbox"]'))
+  .find((input) => (input.closest("label") || input.parentElement)?.textContent.includes("节能模式"));
+if (ecoInput) { ecoInput.click(); }
+await new Promise((r) => setTimeout(r, 50));
 const extractBtn = Array.from(ew.document.querySelectorAll("#dc-vue-root button"))
   .find((b) => b.textContent.indexOf("执行结构化抽取") >= 0);
 if (extractBtn) {
   extractBtn.dispatchEvent(new ew.MouseEvent("click", { bubbles: true }));
 }
+await new Promise((r) => setTimeout(r, 50));
 const extractSubmit = extractSubmits[0];
+const fd = extractSubmit && extractSubmit.options.body;
+check("extract FormData 请求", !!fd && typeof fd.getAll === "function");
 check("extract action", !!extractSubmit && extractSubmit.action.endsWith("/extract"));
-checkFields("extract", extractSubmit);
-check("extract doc_files 字段", !!extractSubmit &&
-  extractSubmit.names.includes("doc_files"));
-check("extract async 模式回填", !!extractSubmit &&
-  extractSubmit.fields.mode === "async");
+check("extract 不手动设置 Content-Type", !!extractSubmit &&
+  !extractSubmit.options.headers?.["Content-Type"]);
+check("extract 两个真实文件 part", !!fd && fd.getAll("doc_files").length === 2 &&
+  fd.get("doc_files") instanceof ew.File);
+check("extract eco=1", !!fd && fd.get("eco") === "1");
+check("extract async 模式回填", !!fd && fd.get("mode") === "async");
+check("extract SSR 字段全集", !!fd && expectedFields["/extract"].every((n) => fd.has(n)));
+check("SSR 无 JS 上传与 CSRF 字段", ssrExtractReady);
+if (!ssrExtractReady) { console.log("SSR 诊断", !!extractForm?.querySelector('input[type="file"][name="doc_files"][multiple]'), !!extractForm?.querySelector('input[name="csrf_token"]')); }
 
 console.log(`\n${pass}/${total} checks passed; jsdom errors=${errors.length}`);
 if (errors.length) { errors.slice(0, 3).forEach((e) => console.log("  ERR", e.slice(0, 200))); }

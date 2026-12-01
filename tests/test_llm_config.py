@@ -134,7 +134,7 @@ def test_urllib_transport_calls_online_endpoint(fake_endpoint, isolated_llm, mon
     assert calls[0]["model"] == "fake-model"
 
 
-def test_get_provider_online_drives_rule_generation(fake_endpoint, isolated_llm, monkeypatch):
+def test_get_provider_online_drives_rule_generation(fake_endpoint, isolated_llm, monkeypatch, lots_small_path):
     from rules import generate_rules_legacy as generate_rules
 
     url, calls = fake_endpoint
@@ -146,7 +146,7 @@ def test_get_provider_online_drives_rule_generation(fake_endpoint, isolated_llm,
     provider = isolated_llm.get_provider()
     assert provider.name == "openai-compat"
     rule, meta = generate_rules(
-        "均值填充缺失", {"path": str(ROOT / "lots.csv"), "format": "csv"}, [], provider
+        "均值填充缺失", {"path": str(lots_small_path), "format": "csv"}, [], provider
     )
     assert meta["mode"] == "online"
     assert meta["degraded"] is False
@@ -187,3 +187,51 @@ def test_llm_check_cli_masks_credentials():
     assert p.returncode == 0, p.stdout + p.stderr
     assert '"mode"' in p.stdout
     assert FAKE_KEY not in p.stdout
+
+
+def _ok_response():
+    return 200, {"choices": [{"message": {"content": "ok"}}]}, {}
+
+
+def test_429_is_retried_with_retry_after(isolated_llm, monkeypatch):
+    provider = isolated_llm.OpenAICompatProvider(
+        "http://127.0.0.1:9/v1", FAKE_KEY, "fake-model", timeout=1, max_retries=1
+    )
+    calls = []
+    sleeps = []
+
+    def fake_post(url, headers, payload, timeout):
+        calls.append(url)
+        if len(calls) == 1:
+            return 429, {"error": {"code": "rate_limit"}}, {"Retry-After": "1"}
+        return _ok_response()
+
+    monkeypatch.setattr(provider, "_post_json", fake_post)
+    monkeypatch.setattr(isolated_llm.time, "sleep", sleeps.append)
+
+    assert provider.complete("system", "user") == "ok"
+    assert len(calls) == 2
+    assert sleeps == [1.0]
+
+
+def test_400_is_not_retried_and_keeps_error_summary(isolated_llm, monkeypatch):
+    from llm_provider import LLMError
+
+    provider = isolated_llm.OpenAICompatProvider(
+        "http://127.0.0.1:9/v1", FAKE_KEY, "fake-model", timeout=1, max_retries=3
+    )
+    calls = []
+
+    def fake_post(url, headers, payload, timeout):
+        calls.append(url)
+        return 400, {"error": {"code": "invalid_request", "message": "bad request"}}, {}
+
+    monkeypatch.setattr(provider, "_post_json", fake_post)
+    monkeypatch.setattr(isolated_llm.time, "sleep", lambda *_args: None)
+
+    with pytest.raises(LLMError) as exc:
+        provider.complete("system", "user")
+    assert len(calls) == 1
+    assert exc.value.status == 400
+    assert "invalid_request" in str(exc.value)
+    assert "bad request" in str(exc.value)

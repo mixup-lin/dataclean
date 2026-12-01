@@ -101,7 +101,8 @@ def test_post_without_same_origin_header_is_rejected(tmp_path: Path) -> None:
 def test_real_server_roots_do_not_expose_project_secrets() -> None:
     from ops.guards import validate_source_path
 
-    secret = webapp.ROOT / ".env"
+    secret = webapp.ROOT / "pytest.ini"
+    assert secret.is_file()
     assert not any(secret == r or r in secret.parents for r in webapp.WEB_ALLOWED_ROOTS)
     with pytest.raises(Exception, match="超出允许目录"):
         validate_source_path({"path": str(secret)}, webapp.WEB_ALLOWED_ROOTS)

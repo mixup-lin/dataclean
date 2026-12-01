@@ -453,11 +453,12 @@ def test_english_columns_end_to_end(tmp_path):
     assert summary["task"]["task_type"] == "summary"
 
 
-def test_workbench_renders_alias_field_and_column_hints(tmp_path):
+def test_workbench_renders_alias_field_and_column_hints(tmp_path, lots_small_path, monkeypatch):
     import webapp
 
+    monkeypatch.setattr(webapp, "WEB_ALLOWED_ROOTS", (lots_small_path,))
     reply = webapp._workbench(
-        {}, str(tmp_path), intent="按小区统计条数", source_path="lots.csv",
+        {}, str(tmp_path), intent="按小区统计条数", source_path=str(lots_small_path),
         source_format="csv", column_aliases="地区 = 市",
     )
     body = reply.body

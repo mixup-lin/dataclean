@@ -20,17 +20,24 @@
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import html as _html
 import json
 import logging
 import re
+import secrets
+import tempfile
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from io import BytesIO
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Tuple, Union
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 from llm_provider import describe_provider, get_provider
+from ops.errors import RuleValidationError
 from jobs import TooManyActiveJobs, get_manager as get_job_manager
 from charts_svg import render_chart
 from exporters import (
@@ -42,7 +49,17 @@ from exporters import (
     read_page,
 )
 from formatting import _esc, _fmt_num, _svg_gauge
-from sources import save_upload
+from sources import (
+    MAX_FILES, UploadLimitError, cleanup_expired_uploads, save_stream_upload,
+)
+
+try:
+    from config import MAX_REQUEST_BYTES, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, UPLOAD_RETENTION_DAYS
+except ImportError:  # pragma: no cover
+    MAX_REQUEST_BYTES = 210 * 1024 * 1024
+    MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+    MAX_UPLOAD_MB = 20
+    UPLOAD_RETENTION_DAYS = 7
 
 LOGGER = logging.getLogger("etl")
 
@@ -67,10 +84,47 @@ WEB_ALLOWED_ROOTS: Tuple[Path, ...] = (
     ROOT / "lots.csv",
 )
 
-# HTTP 层请求体上限：应用层 save_upload 有 200MB / 文档 30MB 的限制，但那一步
-# 在整包读入内存之后才执行。这里在传输层先拦截超大请求，避免内存耗尽（DoS）。
-# 需大于单个上传上限，留出 multipart 边界与多文件开销。
-MAX_BODY_BYTES = 256 * 1024 * 1024  # 256 MiB
+# 请求体与文件限额统一来自 config.py，兼容旧常量名。
+MAX_BODY_BYTES = MAX_REQUEST_BYTES
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
+_CSRF_SECRET = secrets.token_bytes(32)
+_CSRF_TOKEN: ContextVar[str] = ContextVar("dc_csrf_token", default="")
+_CSRF_COOKIE: ContextVar[str] = ContextVar("dc_csrf_cookie", default="")
+_CSP_NONCE: ContextVar[str] = ContextVar("dc_csp_nonce", default="")
+
+
+def _is_loopback(host: str) -> bool:
+    host = str(host or "").strip().lower()
+    if host.startswith("["):
+        name = host.split("]", 1)[0] + "]"
+    else:
+        name = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+    return name in LOOPBACK_HOSTS
+
+
+def _csrf_signature(session: str) -> str:
+    return hmac.new(_CSRF_SECRET, session.encode("ascii"), hashlib.sha256).hexdigest()
+
+
+def _csrf_context(cookie: str = "") -> Tuple[str, str]:
+    session = cookie if re.fullmatch(r"[0-9a-f]{64}", cookie or "") else secrets.token_hex(32)
+    return f"{session}.{_csrf_signature(session)}", session
+
+
+def _security_headers() -> Dict[str, str]:
+    nonce = _CSP_NONCE.get()
+    csp = (
+        "default-src 'self'; script-src 'self' 'nonce-" + nonce + "'; "
+        "style-src 'self' 'nonce-" + nonce + "'; style-src-attr 'none'; "
+        "img-src 'self' data:; font-src 'self' data:; connect-src 'self'; "
+        "object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+    )
+    return {
+        "X-Frame-Options": "DENY",
+        "Content-Security-Policy": csp,
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+    }
 
 # 执行等待层：纯 CSS + 一小段渐进增强脚本（禁用 JS 时表单仍可提交）。
 # 提交后立即显示阶段文案 / 计时 / 进度条，并禁用提交按钮防止重复请求；
@@ -81,7 +135,7 @@ WAIT_HTML = """
     <div class="dc-spinner" aria-hidden="true"><i></i><i></i><i></i></div>
     <div class="dc-wait-title" id="dc-wait-title">正在处理…</div>
     <div class="dc-wait-stage" id="dc-wait-stage">读取数据源…</div>
-    <div class="dc-wait-track"><div class="dc-wait-bar" id="dc-wait-bar"></div></div>
+    <div class="dc-wait-track"><svg class="dc-wait-bar" id="dc-wait-bar" width="100%" height="100%" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true"><rect id="dc-wait-fill" width="8" height="8" rx="4" fill="currentColor"/></svg></div>
     <div class="dc-wait-foot">已等待 <b id="dc-wait-sec">0</b> 秒 · 处理期间请勿重复提交</div>
   </div>
 </div>
@@ -91,7 +145,7 @@ WAIT_HTML = """
   if (!overlay) { return; }
   var title = document.getElementById('dc-wait-title');
   var stage = document.getElementById('dc-wait-stage');
-  var bar = document.getElementById('dc-wait-bar');
+  var bar = document.getElementById('dc-wait-fill');
   var sec = document.getElementById('dc-wait-sec');
   var stages = [], start = 0, timer = null;
   function hide() {
@@ -111,7 +165,7 @@ WAIT_HTML = """
     if (stages.length) {
       var idx = Math.min(stages.length - 1, Math.floor(s / 3));
       stage.textContent = stages[idx];
-      bar.style.width = Math.min(96, 8 + idx * 22 + (s % 3) * 3) + '%';
+      bar.setAttribute('width', String(Math.min(96, 8 + idx * 22 + (s % 3) * 3)));
     }
   }
   function show(form, btn) {
@@ -121,7 +175,7 @@ WAIT_HTML = """
       '读取数据源,执行清洗与类型转换,运行算子步骤,生成结果与报告';
     stages = raw.split(',').filter(Boolean);
     stage.textContent = stages[0];
-    bar.style.width = '8%';
+    bar.setAttribute('width', '8');
     sec.textContent = '0';
     start = Date.now();
     overlay.classList.add('on');
@@ -218,6 +272,28 @@ def render(page: str, **values: Any) -> str:
     elif "id=\"dc-wait\"" not in text:
         text = text.replace("</body>", WAIT_HTML + "\n</body>", 1)
     text = re.sub(r"\{\{[A-Z0-9_]+\}\}", "", text)
+    nonce = _CSP_NONCE.get() or secrets.token_urlsafe(18)
+    # 内联样式迁移到 nonce 样式表，严格 CSP 下不使用 unsafe-inline。
+    inline_rules: List[str] = []
+    def _style_class(match: re.Match[str]) -> str:
+        css = match.group(1).replace('"', "&quot;")
+        cls = f"dc-inline-{len(inline_rules)}"
+        inline_rules.append(f".{cls}{{{css}}}")
+        return f'class="{cls}"'
+    text = re.sub(r'style="([^"]*)"', _style_class, text)
+    if inline_rules:
+        sheet = f'<style nonce="{nonce}">' + "".join(inline_rules) + "</style>"
+        text = text.replace("</head>", sheet + "</head>", 1)
+    text = re.sub(r"<(script|style)(?![^>]*\bnonce=)", rf'<\1 nonce="{nonce}"', text)
+    token = _html.escape(_CSRF_TOKEN.get(), quote=True)
+    if token:
+        # form 标签允许跨行（如 /extract 的 enctype + data-stages 分两行）；
+        # 负向先行断言保证只在同一标签内寻找 method=post，不跨越到下一个标签。
+        text = re.sub(
+            r'(<form\b(?:(?!>)[\s\S])*method\s*=\s*["\']post["\'][\s\S]*?>)',
+            rf'\1<input type="hidden" name="csrf_token" value="{token}">', text,
+            flags=re.IGNORECASE,
+        )
     # 注入 Vue 渐进增强层（本地 bundle；加载失败时 SSR 骨架原样可用）
     page_key = Path(page).stem
     text = text.replace(
@@ -383,11 +459,14 @@ def _task_chips(intent: str) -> str:
     )
 
 
-def _pick_upload(files: Optional[Dict[str, List[Tuple[str, bytes]]]], key: str) -> Any:
+def _pick_upload(files: Optional[Dict[str, List[Tuple[str, Union[bytes, BinaryIO]]]]], key: str) -> Any:
     items = (files or {}).get(key) or []
     for filename, data in items:
-        if data:
-            return save_upload(filename or f"{key}.csv", data)
+        stream = BytesIO(data) if isinstance(data, (bytes, bytearray)) else data
+        if stream.read(1):
+            stream.seek(0)
+            return save_stream_upload(filename or f"{key}.csv", stream)
+        stream.seek(0)
     return None
 
 
@@ -414,6 +493,8 @@ def _collect_sources(
     main_upload = None
     try:
         main_upload = _pick_upload(files, "source_file")
+    except UploadLimitError:
+        raise
     except Exception as exc:  # noqa: BLE001 - 上传失败逐条提示
         errors.append(f"主表上传失败：{exc}")
     main_path = _form_value(form, "source_path", "lots.csv").strip()
@@ -433,6 +514,8 @@ def _collect_sources(
         upload = None
         try:
             upload = _pick_upload(files, f"extra{i}_file")
+        except UploadLimitError:
+            raise
         except Exception as exc:  # noqa: BLE001
             errors.append(f"附加表 {i} 上传失败：{exc}")
         path = _form_value(form, f"extra{i}_path").strip()
@@ -823,6 +906,8 @@ def _workbench(
         SCHEMA_PANEL=_schema_panel_html(meta),
         RULE_JSON_RAW=_esc(rule_raw), RULE_PREVIEW=rule_preview,
         CONTRACT=CONTRACT_RULES, RUNS=_runs_html(base_output),
+        UPLOAD_HINT=f"每个文件 ≤{MAX_UPLOAD_MB}MB，一次最多 {MAX_FILES} 个文件",
+
         EXTRA1_OPEN="open" if extras[0]["alias"] else "",
         EXTRA1_ALIAS=_esc(extras[0]["alias"]), EXTRA1_PATH=_esc(extras[0]["path"]),
         EXTRA1_FORMAT_OPTIONS=_format_options(extras[0]["format"], "extra1_format"),
@@ -1365,6 +1450,8 @@ def _extract_page(
         "extract.html",
         BODY_CLASS=_body_class(v), NAV=_nav("extract"),
         SUPPORTED="PDF / DOCX / TXT / 图片",
+        UPLOAD_HINT=f"每个文件 ≤{MAX_UPLOAD_MB}MB，一次最多 {MAX_FILES} 个文件",
+
         DOC_PATH=_esc(doc_path), DOC_SAMPLES=_doc_samples(),
         LOCAL_DOC_OPTIONS="".join(local_options),
         SCHEMA_TEXT=_esc(schema_text), ERRORS=err_html, META=meta_html,
@@ -1576,24 +1663,40 @@ def _form_list(form: Dict[str, List[str]], key: str) -> List[str]:
     return form.get(key) or []
 
 
-def _csrf_violation(method: str, headers: Optional[Dict[str, str]]) -> bool:
-    """浏览器 POST 必须携带与 Host 同源的 Origin/Referer。
-
-    内部库调用（测试直接调用 ``handle_request``）没有 headers，视为非浏览器
-    客户端并跳过；真实 HTTP 适配器始终传入 headers，此时缺失 Origin/Referer
-    或 Host 一律拒绝，避免"缺 header 即放行"绕过同源校验。
-    """
-    if method.upper() != "POST" or headers is None:
+def _csrf_violation(
+    method: str, headers: Optional[Dict[str, str]],
+    form: Optional[Dict[str, List[str]]] = None,
+) -> bool:
+    """回环 Host + 必需同源头 + 会话签名 token；非 HTTP 库调用保持兼容。"""
+    if method.upper() not in {"POST", "PUT", "PATCH", "DELETE"} or headers is None:
         return False
     lower = {str(k).lower(): str(v) for k, v in headers.items()}
     host = lower.get("host", "").strip()
     origin = lower.get("origin") or lower.get("referer")
-    if not host or not origin:
+    if not host or not origin or not _is_loopback(host):
         return True
     parsed = urlparse(origin)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return True
-    return parsed.netloc.lower() != host.lower()
+    if parsed.netloc.lower() != host.lower():
+        return True
+    if lower.get("sec-fetch-site", "same-origin") not in {"same-origin", "none"}:
+        return True
+    supplied = lower.get("x-csrf-token", "") or _form_value(form or {}, "csrf_token")
+    if not supplied or "." not in supplied:
+        return True
+    session, signature = supplied.rsplit(".", 1)
+    if not re.fullmatch(r"[0-9a-f]{64}", session or ""):
+        return True
+    cookie = ""
+    raw_cookie = lower.get("cookie", "")
+    for part in raw_cookie.split(";"):
+        key, sep, value = part.strip().partition("=")
+        if sep and key.lower() == "dc_csrf":
+            cookie = value.strip()
+    if not cookie or not hmac.compare_digest(cookie, session):
+        return True
+    return not hmac.compare_digest(signature, _csrf_signature(session))
 
 
 def _allowed_doc_path(
@@ -1616,12 +1719,63 @@ def handle_request(
     method: str, path: str,
     query: Dict[str, List[str]], form: Dict[str, List[str]],
     state: AppState,
-    files: Optional[Dict[str, List[Tuple[str, bytes]]]] = None,
+    files: Optional[Dict[str, List[Tuple[str, Union[bytes, BinaryIO]]]]] = None,
     headers: Optional[Dict[str, str]] = None,
 ) -> Reply:
-    """统一请求分派，返回 Reply。files 为 {字段名: [(文件名, 字节)]}。"""
-    if _csrf_violation(method, headers):
-        return Reply(status=403, body="跨站请求被拒绝：Origin 与 Host 不同源")
+    """统一请求分派；关闭解析器创建的临时流并附加安全头。"""
+    cookie = ""
+    if headers is not None:
+        cookie_header = next((v for k, v in headers.items() if k.lower() == "cookie"), "")
+        cookie = next((v.split("=", 1)[1] for v in cookie_header.split(";")
+                       if v.strip().startswith("dc_csrf=")), "")
+    # 无 headers 的内部渲染（dump-pages / 直接调用）也需要可用 token，
+    # 否则 SSR 页面缺少隐藏字段，前端 FormData 与无 JS 提交都会失败。
+    token, session = _csrf_context(cookie)
+    _CSRF_TOKEN.set(token)
+    _CSRF_COOKIE.set(session)
+    _CSP_NONCE.set(secrets.token_urlsafe(18))
+    try:
+        if sum(len(items) for items in (files or {}).values()) > MAX_FILES:
+            reply = Reply(status=413, body=f"一次最多上传 {MAX_FILES} 个文件",
+                          content_type="text/plain; charset=utf-8")
+            reply.headers.update(_security_headers())
+            return reply
+        if _csrf_violation(method, headers, form):
+            reply = Reply(status=403, body="跨站请求被拒绝：Host、Origin 或 CSRF token 无效")
+            reply.headers.update(_security_headers())
+            return reply
+        return _dispatch_request(method, path, query, form, state, files or {}, headers)
+    except UploadLimitError as exc:
+        reply = Reply(status=413, body=str(exc), content_type="text/plain; charset=utf-8")
+        reply.headers.update(_security_headers())
+        return reply
+    except RuleValidationError as exc:
+        if "超过" in str(exc) and "上限" in str(exc):
+            return Reply(status=413, body=str(exc), content_type="text/plain; charset=utf-8")
+        raise
+    finally:
+        for items in (files or {}).values():
+            for _name, data in items:
+                if not isinstance(data, (bytes, bytearray)):
+                    data.close()
+
+
+def _dispatch_request(
+    method: str, path: str, query: Dict[str, List[str]], form: Dict[str, List[str]],
+    state: AppState, files: Dict[str, List[Tuple[str, Union[bytes, BinaryIO]]]],
+    headers: Optional[Dict[str, str]],
+) -> Reply:
+    reply = _dispatch_inner(method, path, query, form, state, files, headers)
+    reply.headers.update(_security_headers())
+    return reply
+
+
+def _dispatch_inner(
+    method: str, path: str, query: Dict[str, List[str]], form: Dict[str, List[str]],
+    state: AppState, files: Dict[str, List[Tuple[str, Union[bytes, BinaryIO]]]],
+    headers: Optional[Dict[str, str]],
+) -> Reply:
+
     # 静态样式
     if path == "/static/style.css":
         css = (STATIC / "style.css").read_text(encoding="utf-8")
@@ -1994,8 +2148,8 @@ def handle_request(
                 doc_path=_form_value(query, "doc_path"),
             )
         from doc_extract import (
-            ECO_DEFAULTS, extract_document, extract_documents_batch,
-            parse_schema, save_document_upload,
+            ECO_DEFAULTS, SUPPORTED_EXTENSIONS, extract_document, extract_documents_batch,
+            parse_schema,
         )
         from exporters import export_extraction_batch
 
@@ -2039,11 +2193,20 @@ def handle_request(
                                  errors=[f"字段定义解析失败：{exc}"], **common)
         paths: List[str] = []
         upload_errors: List[str] = []
+        doc_root = ROOT / "uploads" / "docs"
+        doc_formats = {ext: "document" for ext in SUPPORTED_EXTENSIONS}
         for filename, data in (files or {}).get("doc_files") or []:
-            if not data:
+            stream = BytesIO(data) if isinstance(data, (bytes, bytearray)) else data
+            if not stream.read(1):
+                stream.seek(0)
                 continue
+            stream.seek(0)
             try:
-                paths.append(save_document_upload(filename, data))
+                saved = save_stream_upload(filename, stream, root=doc_root,
+                                           allowed_formats=doc_formats)
+                paths.append(saved["path"])
+            except UploadLimitError:
+                raise
             except Exception as exc:  # noqa: BLE001 - 单个上传失败不影响其余
                 upload_errors.append(f"{filename}：{exc}")
         local = _form_value(form, "local_doc").strip()
@@ -2148,8 +2311,8 @@ def _reply_to_flask(reply: Reply):
 
 
 def _parse_multipart(
-    content_type: str, raw: bytes
-) -> Tuple[Dict[str, List[str]], Dict[str, List[Tuple[str, bytes]]]]:
+    content_type: str, raw: Union[bytes, BinaryIO]
+) -> Tuple[Dict[str, List[str]], Dict[str, List[Tuple[str, BinaryIO]]]]:
     """用标准库手动解析 multipart/form-data（无 Flask 时的降级路径）。
 
     不依赖 ``email.parser``：浏览器对 ``Content-Transfer-Encoding: binary``
@@ -2157,50 +2320,101 @@ def _parse_multipart(
     ``intent`` 等文本字段解析为空（表现为「需求描述不能为空」）。这里按
     边界切片，逐个字段提取，单字段失败不影响其余字段。
     """
-    form: Dict[str, List[str]] = {}
-    files: Dict[str, List[Tuple[str, bytes]]] = {}
+    if isinstance(raw, bytes) and len(raw) > MAX_BODY_BYTES:
+        raise UploadLimitError("请求体超过允许上限")
     m = re.search(r"boundary=([^;]+)", content_type, re.IGNORECASE)
     if not m:
-        return form, files
-    boundary = m.group(1).strip().strip('"').strip().encode("utf-8", "replace")
-    if not boundary:
-        return form, files
-    # 按 "--boundary" 切分：parts[0] 为前导空段，parts[-1] 为结尾的 "--"
-    parts = raw.split(b"--" + boundary)
-    for part in parts[1:-1]:
-        if not part:
-            continue
-        # 去掉紧跟边界之后的一个换行（CRLF 或 LF）
-        if part.startswith(b"\r\n"):
-            part = part[2:]
-        elif part.startswith(b"\n"):
-            part = part[1:]
-        # 头与体之间以空行分隔；这里必须先定位空行，再处理体尾换行，
-        # 否则空值字段（如空的 columns / 别名）会把分隔空行吃掉而被丢弃。
-        if b"\r\n\r\n" in part:
-            header_raw, body = part.split(b"\r\n\r\n", 1)
-            trail = b"\r\n"
-        elif b"\n\n" in part:
-            header_raw, body = part.split(b"\n\n", 1)
-            trail = b"\n"
-        else:
-            continue
-        # 体尾的一个换行属于下一个边界，需剔除（空体时即空字符串）
-        if body.endswith(trail):
-            body = body[: -len(trail)]
-        header = header_raw.decode("utf-8", "replace").replace("\r\n", "\n")
-        name = filename = ""
-        for line in header.split("\n"):
-            if line.lower().startswith("content-disposition:"):
-                name = _header_param(line, "name")
-                filename = _header_param(line, "filename")
-        if not name:
-            continue
-        if filename:
-            files.setdefault(name, []).append((filename, body))
-        else:
-            form.setdefault(name, []).append(body.decode("utf-8", "replace"))
-    return form, files
+        return {}, {}
+    boundary_text = m.group(1).strip().strip('"').strip()
+    if not boundary_text:
+        return {}, {}
+    boundary = b"--" + boundary_text.encode("utf-8", "replace")
+    form: Dict[str, List[str]] = {}
+    files: Dict[str, List[Tuple[str, BinaryIO]]] = {}
+
+    def copy_body(source: BinaryIO, dest: BinaryIO) -> int:
+        markers = (b"\r\n" + boundary, b"\n" + boundary)
+        pending = b""
+        size = 0
+        while True:
+            chunk = source.read(65536)
+            if not chunk:
+                dest.write(pending)
+                return size + len(pending)
+            data = pending + chunk
+            hits = [(data.find(marker), marker) for marker in markers if marker in data]
+            if hits:
+                pos, marker = min(hits)
+                dest.write(data[:pos])
+                extra = len(data) - pos
+                if extra:
+                    source.seek(-extra, 1)
+                return size + pos
+            keep = max(len(marker) for marker in markers) - 1
+            dest.write(data[:-keep])
+            size += len(data) - keep
+            if size > MAX_BODY_BYTES:
+                raise UploadLimitError("请求体超过允许上限")
+            pending = data[-keep:]
+
+    try:
+        with (BytesIO(raw) if isinstance(raw, bytes) else raw) as source:
+            source.seek(0, 2)
+            if source.tell() > MAX_BODY_BYTES:
+                raise UploadLimitError("请求体超过允许上限")
+            source.seek(0)
+            first = source.readline(1024)
+            if first.strip() != boundary:
+                return form, files
+            file_count = 0
+            while True:
+                if source.readline(1) == b"":
+                    break
+                source.seek(-1, 1)
+                headers: List[str] = []
+                while True:
+                    line = source.readline(16385)
+                    if not line or line in (b"\r\n", b"\n"):
+                        break
+                    if len(line) > 16384:
+                        raise UploadLimitError("multipart 头超过允许上限")
+                    headers.append(line.decode("utf-8", "replace"))
+                name = filename = ""
+                for line in headers:
+                    if line.lower().startswith("content-disposition:"):
+                        name = _header_param(line, "name")
+                        filename = _header_param(line, "filename")
+                if not name:
+                    continue
+                if filename:
+                    file_count += 1
+                    if file_count > MAX_FILES:
+                        raise UploadLimitError(f"一次最多上传 {MAX_FILES} 个文件")
+                body: Optional[BinaryIO] = tempfile.SpooledTemporaryFile(max_size=1024 * 1024)
+                try:
+                    size = copy_body(source, body)
+                    body.seek(0)
+                    if filename:
+                        if size:
+                            files.setdefault(name, []).append((filename, body))
+                            body = None
+                    else:
+                        form.setdefault(name, []).append(body.read().decode("utf-8", "replace"))
+                finally:
+                    if body is not None:
+                        body.close()
+                source.readline(2)
+                if source.read(len(boundary)) != boundary:
+                    break
+                suffix = source.readline(3)
+                if suffix.strip() == b"--" or not suffix:
+                    break
+            return form, files
+    except Exception:
+        for items in files.values():
+            for _name, stream in items:
+                stream.close()
+        raise
 
 
 def _header_param(header_line: str, key: str) -> str:
@@ -2218,28 +2432,60 @@ def _make_flask(state: AppState):
     app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = MAX_BODY_BYTES
 
+    @app.errorhandler(413)
+    def too_large(_exc):
+        return _reply_to_flask(Reply(status=413, body="请求体超过允许上限",
+                                    content_type="text/plain; charset=utf-8"))
+
+    @app.after_request
+    def security_headers(response):
+        for key, value in _security_headers().items():
+            response.headers[key] = value
+        session = _CSRF_COOKIE.get()
+        if session:
+            response.set_cookie("dc_csrf", session, httponly=True, samesite="Strict",
+                                secure=request.is_secure)
+        return response
+
     @app.route("/", defaults={"path": ""}, methods=["GET", "POST"])
     @app.route("/<path:path>", methods=["GET", "POST"])
     def catch_all(path: str):
         full = "/" + path
+        if request.content_length and request.content_length > MAX_BODY_BYTES:
+            return _reply_to_flask(Reply(status=413, body="请求体超过允许上限",
+                                        content_type="text/plain; charset=utf-8"))
+        if sum(len(request.files.getlist(key)) for key in request.files) > MAX_FILES:
+            return _reply_to_flask(Reply(status=413, body=f"一次最多上传 {MAX_FILES} 个文件",
+                                        content_type="text/plain; charset=utf-8"))
+        # 落盘前预检单文件声明大小，避免 210MB 临时目录峰值。
+        for key in request.files:
+            for storage in request.files.getlist(key):
+                size = storage.content_length
+                if size is not None and size > MAX_UPLOAD_BYTES:
+                    return _reply_to_flask(Reply(
+                        status=413, body=f"单文件大小超过 {MAX_UPLOAD_MB}MB 上限",
+                        content_type="text/plain; charset=utf-8"))
         query = {k: v for k, v in request.args.lists()}
         form = {k: request.form.getlist(k) for k in request.form.keys()}
-        files: Dict[str, List[Tuple[str, bytes]]] = {}
-        try:
+        files: Dict[str, List[Tuple[str, BinaryIO]]] = {}
+        with tempfile.TemporaryDirectory(prefix="dc-upload-") as temp:
             for key in request.files:
                 items = []
-                for storage in request.files.getlist(key):
-                    items.append((storage.filename or key, storage.read()))
+                for index, storage in enumerate(request.files.getlist(key)):
+                    dest = Path(temp) / f"{len(files)}_{index}"
+                    storage.save(dest)
+                    items.append((storage.filename or key, dest.open("rb")))
                 if items:
                     files[key] = items
-        except Exception:  # noqa: BLE001 - 非 multipart 请求
-            files = {}
-        return _reply_to_flask(
-            handle_request(
-                request.method, full, query, form, state, files,
-                headers=dict(request.headers),
-            )
-        )
+            try:
+                return _reply_to_flask(
+                    handle_request(request.method, full, query, form, state, files,
+                                   headers=dict(request.headers))
+                )
+            finally:
+                for items in files.values():
+                    for _name, stream in items:
+                        stream.close()
 
     return app
 
@@ -2269,30 +2515,43 @@ class _StdHandler(BaseHTTPRequestHandler):
                 length = 0
             if length < 0 or length > MAX_BODY_BYTES:
                 LOGGER.warning("拒绝超大请求：Content-Length=%d", length)
-                self.send_response(413)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
+                self._write_reply(Reply(status=413, body="请求体超过允许上限",
+                                        content_type="text/plain; charset=utf-8"), method)
                 return
-            raw = self.rfile.read(length)
             content_type = self.headers.get("Content-Type", "")
-            if content_type.lower().startswith("multipart/form-data"):
-                form, files = _parse_multipart(content_type, raw)
-            else:
-                form = parse_qs(
-                    raw.decode("utf-8", errors="replace"), keep_blank_values=True
-                )
+            with tempfile.SpooledTemporaryFile(max_size=1024 * 1024) as raw:
+                remaining = length
+                while remaining:
+                    chunk = self.rfile.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    raw.write(chunk)
+                    remaining -= len(chunk)
+                raw.seek(0)
+                if content_type.lower().startswith("multipart/form-data"):
+                    form, files = _parse_multipart(content_type, raw)
+                else:
+                    form = parse_qs(raw.read(MAX_BODY_BYTES).decode("utf-8", errors="replace"),
+                                    keep_blank_values=True)
         reply = handle_request(
             method, path, query, form, self.state, files,
             headers=dict(self.headers),
         )
+        self._write_reply(reply, method)
+
+    def _write_reply(self, reply: Reply, method: str) -> None:
+        _CSP_NONCE.set(_CSP_NONCE.get() or secrets.token_urlsafe(18))
+        headers = {**_security_headers(), **reply.headers}
         body = reply.body
         payload = body.encode("utf-8") if isinstance(body, str) else (body or b"")
         self.send_response(reply.status)
         self.send_header("Content-Type", reply.content_type)
         self.send_header("Content-Length", str(len(payload)))
-        for k, val in reply.headers.items():
-            self.send_header(k, val)
+        for key, value in headers.items():
+            self.send_header(key, value)
+        session = _CSRF_COOKIE.get()
+        if session:
+            self.send_header("Set-Cookie", f"dc_csrf={session}; HttpOnly; SameSite=Strict; Path=/")
         self.end_headers()
         if method != "HEAD":
             self.wfile.write(payload)
@@ -2317,6 +2576,7 @@ def run_server(host: str = "127.0.0.1", port: int = 8765,
             "禁止 0.0.0.0 等非本地绑定"
         )
     _ensure_samples()
+    cleanup_expired_uploads(retention_days=UPLOAD_RETENTION_DAYS)
     state = AppState(base_output, allowed_root=WEB_ALLOWED_ROOTS)
     mode = "Flask" if Flask is not None else "http.server(标准库降级)"
     LOGGER.info("Web 工作台启动: http://%s:%d (%s) 产物目录=%s",

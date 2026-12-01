@@ -7,7 +7,7 @@
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -54,35 +54,44 @@ def apply_normalize(df: pd.DataFrame, step: Dict[str, Any], frames=None, ctx=Non
     into = step.get("into") or f"{column}_{method}"
     num = numeric(df[column])
     frame = df.copy()
+    degenerate = False
     if method == "minmax":
         lo, hi = num.min(), num.max()
-        span = float(hi - lo) if pd.notna(lo) and pd.notna(hi) else 0.0
-        frame[into] = finite((num - lo) / span) if span else 0.0
+        span = hi - lo
+        degenerate = pd.isna(span) or span == 0
+        frame[into] = pd.Series(float("nan"), index=frame.index) if degenerate else finite((num - lo) / span)
     elif method == "zscore":
-        std = float(num.std(ddof=0)) if num.notna().any() else 0.0
-        frame[into] = finite((num - num.mean()) / std) if std else 0.0
+        std = num.std(ddof=0)
+        degenerate = pd.isna(std) or std == 0
+        frame[into] = pd.Series(float("nan"), index=frame.index) if degenerate else finite((num - num.mean()) / std)
     elif method == "rank_pct":
         frame[into] = num.rank(pct=True)
+        degenerate = not num.notna().any()
     else:
         raise RuleValidationError([f"未知标准化方式：{method}"])
-    return frame, f"标准化 {column} → {into}（{method}）"
+    note = f"标准化 {column} → {into}（{method}）"
+    if degenerate:
+        note += "；输入无方差，标准化结果为空"
+    return frame, note
 
 
-def _outlier_mask(num: pd.Series, method: str, threshold: float) -> Tuple[pd.Series, float, float]:
-    """返回 (异常掩码, 下界, 上界)；非数值行不算异常。"""
+def _outlier_mask(
+    num: pd.Series, method: str, threshold: float
+) -> Optional[Tuple[pd.Series, float, float]]:
+    """返回 (异常掩码, 下界, 上界)；无有效值/无方差时返回 None。"""
     clean = num.dropna()
     if clean.empty:
-        return pd.Series(False, index=num.index), 0.0, 0.0
+        return None
     if method == "zscore":
         mean, std = float(clean.mean()), float(clean.std(ddof=0))
         if not std:
-            return pd.Series(False, index=num.index), 0.0, 0.0
+            return None
         lower, upper = mean - threshold * std, mean + threshold * std
     else:  # iqr
         q1, q3 = float(clean.quantile(0.25)), float(clean.quantile(0.75))
         iqr = q3 - q1
         if not iqr:
-            return pd.Series(False, index=num.index), q1, q3
+            return None
         lower, upper = q1 - threshold * iqr, q3 + threshold * iqr
     mask = (num < lower) | (num > upper)
     return mask.fillna(False), lower, upper
@@ -98,7 +107,10 @@ def apply_outlier(df: pd.DataFrame, step: Dict[str, Any], frames=None, ctx=None)
         3.0 if method == "zscore" else 1.5
     )
     num = numeric(df[column])
-    mask, lower, upper = _outlier_mask(num, method, threshold)
+    bounds = _outlier_mask(num, method, threshold)
+    if bounds is None:
+        return df.copy(), "输入无方差或无有效数值，跳过异常值处理"
+    mask, lower, upper = bounds
     count = int(mask.sum())
     frame = df.copy()
     if action == "flag":

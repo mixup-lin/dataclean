@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Tuple
 
-import numpy as np
 import pandas as pd
 
 from formatting import _fmt_num
@@ -15,6 +14,12 @@ from ops.constants import (
 from ops.errors import RuleValidationError
 from ops.primitives import existing_cols, pct_values
 from ops.registry import OpSpec, ParamSpec, register_op
+
+
+def _safe_pct(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
+    """零分母表示未定义，不能伪装成有效的 0%。"""
+    den = denominator.where(denominator != 0)
+    return (numerator / den * 100).astype(float)
 
 
 def apply_pct(df: pd.DataFrame, step: Dict[str, Any], frames=None, ctx=None) -> Tuple[pd.DataFrame, str]:
@@ -28,11 +33,12 @@ def apply_pct(df: pd.DataFrame, step: Dict[str, Any], frames=None, ctx=None) -> 
         mask = build_mask(df, cond)
         numerator = int(mask.sum())
         denominator = int(len(df))
-        ratio = round(numerator / denominator * 100, 4) if denominator else 0.0
+        ratio = _safe_pct(pd.Series([numerator]), pd.Series([denominator])).iloc[0]
+        ratio = round(ratio, 4) if pd.notna(ratio) else float("nan")
         frame = pd.DataFrame([
             {"条件": describe_condition(cond), PCT_NUM_COL: numerator, PCT_DEN_COL: denominator, alias: ratio}
         ])
-        return frame, f"条件占比 {numerator}/{denominator} = {ratio}%"
+        return frame, f"条件占比 {numerator}/{denominator} = {_fmt_num(ratio)}%（分母为 0 时占比未定义）"
 
     bys = existing_cols(df, step.get("by"))
     if not bys:
@@ -44,11 +50,11 @@ def apply_pct(df: pd.DataFrame, step: Dict[str, Any], frames=None, ctx=None) -> 
         total = float(values.sum())
         frame[PCT_NUM_COL] = values
         frame[PCT_DEN_COL] = total
-        frame[alias] = (values / total * 100).round(4) if total else 0.0
-        note = f"构成占比：分母 {_fmt_num(total)}"
+        frame[alias] = _safe_pct(values, pd.Series(total, index=frame.index)).round(4)
+        note = f"构成占比：分母 {_fmt_num(total)}（分母为 0 的组占比为未定义）"
         if step.get("cumulative"):
             frame = frame.sort_values(alias, ascending=False, kind="mergesort")
-            frame[alias] = frame[alias].cumsum().round(4)
+            frame[alias] = frame[alias].cumsum(skipna=False).round(4)
             note += "，已按占比降序累计（帕累托）"
         return frame, note
 
@@ -59,13 +65,13 @@ def apply_pct(df: pd.DataFrame, step: Dict[str, Any], frames=None, ctx=None) -> 
         raise RuleValidationError(["组内占比需要存在的 within 列"])
     denominator = values.groupby([frame[c] for c in bys], dropna=False).transform("sum")
     keys = bys + [c for c in within if c not in bys]
-    den = pd.Series(denominator, index=frame.index).replace(0, np.nan)
+    den = pd.Series(denominator, index=frame.index)
     frame[PCT_NUM_COL] = values
-    frame[PCT_DEN_COL] = den.fillna(0)
-    frame[alias] = (values / den * 100).round(4).fillna(0.0)
+    frame[PCT_DEN_COL] = den
+    frame[alias] = _safe_pct(values, den).round(4)
     frame = frame.sort_values(keys + [alias], ascending=[True] * len(keys) + [False],
                               kind="mergesort", na_position="last")
-    return frame, f"组内占比：按 {'/'.join(bys)} 分组、{'/'.join(within)} 组内归一"
+    return frame, f"组内占比：按 {'/'.join(bys)} 分组、{'/'.join(within)} 组内归一；分母为 0 的组占比为未定义"
 
 
 def _condition_columns(step: Dict[str, Any]) -> List[str]:

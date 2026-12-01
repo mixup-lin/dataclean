@@ -161,12 +161,15 @@ def apply_rate(
     seen: set = set()
     columns = [c for c in columns if not (c in seen or seen.add(c))]
     out = out[columns]
-    rate_value = out[alias].iloc[0] if len(out) else float("nan")
-    rate_text = "未定义" if pd.isna(rate_value) else f"{rate_value}%"
+    all_hit = int(pd.to_numeric(out[true_col], errors="coerce").fillna(0).sum())
+    all_miss = int(pd.to_numeric(out[false_col], errors="coerce").fillna(0).sum())
+    all_num = all_miss if num == "miss" else all_hit
+    all_den = {"total": all_hit + all_miss, "hit": all_hit, "miss": all_miss}[den]
+    rate_value = all_num / all_den * 100 if all_den else float("nan")
+    rate_text = "未定义" if pd.isna(rate_value) else f"{rate_value:.4f}%"
     note = (
-        f"二分类比率（{describe_condition(cond)}）：{t} {int(out[true_col].iloc[0])} / "
-        f"{f} {int(out[false_col].iloc[0])}，"
-        f"{alias} = {num_col}/{den_col} = {rate_text}"
+        f"二分类比率（{describe_condition(cond)}）：{t} {all_hit} / {f} {all_miss}，"
+        f"整体 {alias} = {num_col}/{den_col} = {rate_text}"
     )
     return out, note
 

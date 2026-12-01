@@ -25,6 +25,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import random
 import ast
 import logging
 import os
@@ -51,9 +52,11 @@ class LLMError(RuntimeError):
     """LLM 调用失败的统一异常，kind 便于上层决定重试或报错策略。"""
 
     def __init__(self, message: str, kind: str = "unknown",
-                 codes: Optional[Sequence[str]] = None) -> None:
+                 codes: Optional[Sequence[str]] = None,
+                 status: Optional[int] = None) -> None:
         super().__init__(message)
         self.kind = kind
+        self.status = status
         # 结构化失败码：调用方据此判断拒绝类型，无需解析中文错误文本。
         self.codes: List[str] = [str(c) for c in (codes or [])]
 
@@ -384,22 +387,33 @@ class OpenAICompatProvider:
         self.max_retries = max(0, max_retries)
         self.reason = ""
 
-    @staticmethod
-    def _post_json(
-        url: str, headers: Dict[str, str],
-        payload: Dict[str, Any], timeout: float,
-    ) -> Tuple[int, Dict[str, Any]]:
-        """POST JSON 并返回 (status_code, data)。
+    RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504}
 
-        ``requests`` 可用时优先使用；缺失时退回标准库 ``urllib``，
-        因此无需安装任何可选依赖也能接入在线 LLM。
-        """
+    @staticmethod
+    def _error_summary(data: Any) -> str:
+        """最多保留 512 字符的可读错误，并遮蔽凭据与认证头。"""
+        text = json.dumps(data, ensure_ascii=False) if isinstance(data, (dict, list)) else str(data or "")
+        text = re.sub(r"(?i)(bearer\s+)\S+", r"\1[REDACTED]", text)
+        text = re.sub(r"(?i)((?:api[_-]?key|authorization|token)[\"'\s:=]+)[^\s,}\"']+",
+                      r"\1[REDACTED]", text)
+        return text[:512]
+
+    @classmethod
+    def _post_json(
+        cls, url: str, headers: Dict[str, str],
+        payload: Dict[str, Any], timeout: float,
+    ) -> Tuple[int, Any, Dict[str, str]]:
+        """POST JSON 并返回 (status, body, headers)，不吞掉 4xx 响应。"""
+        def decode(raw: Any) -> Any:
+            text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw or "")
+            try:
+                return json.loads(text)
+            except (ValueError, TypeError):
+                return text[:512]
+
         if requests is not None:
-            resp = requests.post(
-                url, headers=headers, json=payload, timeout=timeout
-            )
-            status = int(resp.status_code)
-            return status, resp.json() if status < 400 else {}
+            resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+            return int(resp.status_code), decode(resp.content), dict(resp.headers)
 
         req = urllib.request.Request(
             url, data=json.dumps(payload).encode("utf-8"),
@@ -407,10 +421,16 @@ class OpenAICompatProvider:
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8")
-                return int(resp.status), json.loads(raw)
+                return int(resp.status), decode(resp.read()), dict(resp.headers)
         except urllib.error.HTTPError as exc:
-            return int(exc.code), {}
+            return int(exc.code), decode(exc.read()), dict(exc.headers)
+
+    @staticmethod
+    def _retry_after(value: str, cap: float = 30.0) -> Optional[float]:
+        try:
+            return min(cap, max(0.0, float(value)))
+        except (TypeError, ValueError):
+            return None
 
     def _call(self, messages: List[Dict[str, Any]], model: str) -> str:
         url = (
@@ -428,23 +448,42 @@ class OpenAICompatProvider:
             "temperature": 0,
         }
         last_kind = "network"
+        last_status: Optional[int] = None
         for attempt in range(self.max_retries + 1):
             started = time.monotonic()
+            retry_after: Optional[float] = None
             try:
-                status, data = self._post_json(url, headers, payload, self.timeout)
+                status, data, response_headers = self._post_json(url, headers, payload, self.timeout)
+                last_status = status
                 elapsed = time.monotonic() - started
-                if status >= 500:
+                summary = self._error_summary(data) if status >= 400 else ""
+                lowered_headers = {str(k).lower(): str(v) for k, v in response_headers.items()}
+                if status in (429, 503):
+                    retry_after = self._retry_after(lowered_headers.get("retry-after", ""))
+                if status in self.RETRYABLE_STATUS:
                     last_kind = "http"
                     LOGGER.warning(
-                        "LLM 服务端错误 status=%s 耗时=%.2fs 第 %d 次",
-                        status, elapsed, attempt + 1,
+                        "LLM 可重试错误 status=%s 耗时=%.2fs 第 %d 次 响应摘要=%s",
+                        status, elapsed, attempt + 1, summary,
                     )
                     if attempt < self.max_retries:
-                        time.sleep(0.5 * (attempt + 1))
+                        delay = retry_after if retry_after is not None else min(
+                            30.0, 0.5 * (2 ** attempt) + random.uniform(0, 0.25))
+                        time.sleep(delay)
                         continue
-                    raise LLMError(f"LLM 服务端错误 HTTP {status}", "http")
+                    raise LLMError(
+                        f"LLM 服务暂时不可用 HTTP {status}: {summary}", "http",
+                        codes=[(data or {}).get("error", {}).get("code", "")]
+                        if isinstance(data, dict) and isinstance(data.get("error"), dict) else [],
+                        status=status,
+                    )
                 if status >= 400:
-                    raise LLMError(f"LLM 请求被拒绝 HTTP {status}", "http")
+                    raise LLMError(
+                        f"LLM 请求被拒绝 HTTP {status}: {summary}", "http",
+                        codes=[data.get("error", {}).get("code", "")]
+                        if isinstance(data, dict) and isinstance(data.get("error"), dict) else [],
+                        status=status,
+                    )
                 content = (
                     data.get("choices", [{}])[0]
                     .get("message", {})
@@ -466,10 +505,11 @@ class OpenAICompatProvider:
                 )
                 if attempt >= self.max_retries:
                     raise LLMError(
-                        f"LLM 网络调用失败: {type(exc).__name__}", last_kind
+                        f"LLM 网络调用失败: {type(exc).__name__}", last_kind,
+                        status=last_status,
                     ) from exc
-                time.sleep(0.5 * (attempt + 1))
-        raise LLMError("LLM 调用重试耗尽", last_kind)
+                time.sleep(min(30.0, 0.5 * (2 ** attempt) + random.uniform(0, 0.25)))
+        raise LLMError("LLM 调用重试耗尽", last_kind, status=last_status)
 
     def complete(self, system: str, user: str) -> str:
         return self._call(

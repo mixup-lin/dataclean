@@ -251,7 +251,7 @@ def test_artifact_download_rejects_symlink_escape(tmp_path: Path) -> None:
     from exporters import resolve_artifact
 
     out = tmp_path / "output"
-    run = out / "run_20260101_000000_abcd"
+    run = out / "run_20260101_000000_abcdef"
     run.mkdir(parents=True)
     (run / "result.csv").write_text("a,b\n1,2\n", encoding="utf-8")
     outside = tmp_path / "secret.csv"
@@ -261,9 +261,9 @@ def test_artifact_download_rejects_symlink_escape(tmp_path: Path) -> None:
         (run / report_name).symlink_to(outside)
     except OSError as exc:  # Windows 无 SeCreateSymbolicLink 权限
         pytest.skip(f"当前环境无法创建符号链接：{exc}")
-    assert resolve_artifact("run_20260101_000000_abcd", "result.csv", str(out))
+    assert resolve_artifact("run_20260101_000000_abcdef", "result.csv", str(out))
     # 名字在白名单内但链接指向外部时，resolve 后仍必须拒绝。
-    assert resolve_artifact("run_20260101_000000_abcd", report_name,
+    assert resolve_artifact("run_20260101_000000_abcdef", report_name,
                             str(out)) is None
 
 

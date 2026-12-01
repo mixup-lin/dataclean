@@ -15,7 +15,7 @@ from rule_executor import apply_step, execute_rule
 from tests.provider_fixture import make_rule
 
 ROOT = Path(__file__).resolve().parents[1]
-LOTS = ROOT / "lots.csv"
+
 
 SAMPLE_CSV = """小区,户型,成交价(元),成交日期,状态,备注
 A,三居,100,2024-01-05,成交, 好房 
@@ -223,19 +223,19 @@ def test_detect_task_type_matrix():
         assert detect_task_type(rule) == expected
 
 
-def test_explicit_rules_cover_task_scenarios():
+def test_explicit_rules_cover_task_scenarios(lots_small_path):
     """七类常见分析意图都有显式规则表达，且能通过注册表契约校验。"""
     from ops.prompt import build_catalog
     from rules import assert_valid_rule, probe_columns
 
-    cols = probe_columns({"path": str(LOTS), "format": "csv"})
+    cols = probe_columns({"path": str(lots_small_path), "format": "csv"})
     scenarios = [
         [{"op": "pct", "scope": "condition",
           "condition": {"column": "成交价(元)", "operator": "gt", "value": 0}, "alias": "成交占比"}],
         [{"op": "aggregate", "by": "小区", "column": "成交价(元)", "func": "count", "alias": "条数"},
          {"op": "pct", "scope": "overall", "by": "小区", "column": "条数", "alias": "占比", "cumulative": True}],
-        [{"op": "aggregate", "by": ["小区", "物业类型"], "column": "成交价(元)", "func": "count", "alias": "条数"},
-         {"op": "pct", "scope": "group", "by": "小区", "within": "物业类型", "column": "条数", "alias": "组内占比"}],
+        [{"op": "aggregate", "by": ["小区", "市"], "column": "成交价(元)", "func": "count", "alias": "条数"},
+         {"op": "pct", "scope": "group", "by": "小区", "within": "市", "column": "条数", "alias": "组内占比"}],
         [{"op": "rank", "by": "成交价(元)", "into": "排名", "topn": 10}],
         [{"op": "date_part", "column": "结束时间", "parts": ["year"]},
          {"op": "count_rows", "by": "结束时间_年", "alias": "条数"}],
@@ -245,15 +245,15 @@ def test_explicit_rules_cover_task_scenarios():
     ]
     catalog = build_catalog()
     for steps in scenarios:
-        rule = make_rule(source_path=str(LOTS), steps=steps)
+        rule = make_rule(source_path=str(lots_small_path), steps=steps)
         assert_valid_rule(rule, cols)
         for step in steps:
             assert f"- {step['op']}:" in catalog
 
 
-def test_execute_proportion_task_writes_task_report(tmp_path):
+def test_execute_proportion_task_writes_task_report(tmp_path, lots_small_path):
     rule = make_rule(
-        source_path=str(LOTS),
+        source_path=str(lots_small_path),
         steps=[
             {"op": "filter", "column": "成交价(元)", "operator": "gt", "value": 0},
             {"op": "aggregate", "by": "小区", "column": "成交价(元)",
@@ -292,9 +292,9 @@ def test_execute_proportion_task_writes_task_report(tmp_path):
     workbook.close()
 
 
-def test_execute_multi_condition_detail_task(tmp_path):
+def test_execute_multi_condition_detail_task(tmp_path, lots_small_path):
     rule = make_rule(
-        source_path=str(LOTS),
+        source_path=str(lots_small_path),
         steps=[
             {"op": "filter", "column": "起拍价(元)", "operator": "gt", "value": 0},
             {"op": "sort", "by": "成交价(元)", "ascending": False},
@@ -307,7 +307,7 @@ def test_execute_multi_condition_detail_task(tmp_path):
     json.dumps(summary["task"], ensure_ascii=False)
 
 
-def test_rule_json_with_sources_roundtrip(tmp_path):
+def test_rule_json_with_sources_roundtrip(tmp_path, lots_small_path):
     """带 sources 的规则可 JSON 序列化并再次校验。"""
     from rules import assert_valid_rule, probe_columns
 
@@ -317,7 +317,7 @@ def test_rule_json_with_sources_roundtrip(tmp_path):
         "version": "2.0",
         "intent": "按小区关联维表",
         "sources": {
-            "main": {"path": str(LOTS), "format": "csv"},
+            "main": {"path": str(lots_small_path), "format": "csv"},
             "dim": {"path": str(dim), "format": "csv"},
         },
         "options": {},

@@ -18,10 +18,6 @@ from sources import (
     union_frames,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
-LOTS = ROOT / "lots.csv"
-
-
 def _left() -> pd.DataFrame:
     return pd.DataFrame({"小区": ["A", "B", "C"], "条数": [3, 2, 1]})
 
@@ -74,13 +70,17 @@ def test_join_rejects_oversized_right_table():
     assert "上限" in str(exc.value)
 
 
-def test_union_keeps_common_columns():
+def test_union_rejects_silent_column_loss():
     left = pd.DataFrame({"a": [1, 2], "b": [3, 4]})
     right = pd.DataFrame({"b": [5], "c": [6]})
-    merged, stats = union_frames(left, right)
+    with pytest.raises(RuleValidationError, match="列集合不一致"):
+        union_frames(left, right)
+    merged, stats = union_frames(left, right, keep="all")
     assert len(merged) == 3
-    assert list(merged.columns) == ["b"]
-    assert stats["dropped_columns"] == ["c"]
+    assert list(merged.columns) == ["a", "b", "c"]
+    assert pd.isna(merged.loc[2, "a"])
+    assert stats["left_only_columns"] == ["a"]
+    assert stats["right_only_columns"] == ["c"]
 
 
 def test_join_missing_key_reports_clear_error():
@@ -93,11 +93,11 @@ def test_join_missing_key_reports_clear_error():
 # ============================================================
 # 多源读取
 # ============================================================
-def test_read_sources_skips_main(tmp_path):
+def test_read_sources_skips_main(tmp_path, lots_small_path):
     dim = tmp_path / "dim.csv"
     dim.write_text("小区名称,片区\nA,城东\n", encoding="utf-8-sig")
     frames = read_sources({
-        "main": {"path": str(LOTS), "format": "csv"},
+        "main": {"path": str(lots_small_path), "format": "csv"},
         "dim": {"path": str(dim), "format": "csv"},
     })
     assert set(frames) == {"dim"}
@@ -145,32 +145,32 @@ def test_safe_filename_keeps_chinese_and_limits_length():
     assert len(safe_filename("x" * 400 + ".csv")) <= 80
 
 
-def test_validate_source_path_blocks_remote_and_escape(tmp_path):
+def test_validate_source_path_blocks_remote_and_escape(tmp_path, lots_small_path):
     with pytest.raises(RuleValidationError):
         validate_source_path({"path": "http://evil.example/a.csv"})
     with pytest.raises(RuleValidationError):
         validate_source_path({"path": str(tmp_path / "nope.csv")})
-    assert validate_source_path({"path": str(LOTS)}).exists()
+    assert validate_source_path({"path": str(lots_small_path)}).exists()
 
 
 # ============================================================
 # 端到端：join 任务
 # ============================================================
-def test_execute_join_task_end_to_end(tmp_path):
+def test_execute_join_task_end_to_end(tmp_path, lots_small_path):
     from rule_executor import execute_rule
     from tests.provider_fixture import make_rule
 
     dim = tmp_path / "communities.csv"
     dim.write_text(
-        "小区名称,片区,挂牌均价\nUnknown,城北,15000\n闽乐家园,城西,18000\n",
+        "小区名称,片区,挂牌均价\nA,城北,15000\nB,城西,18000\n",
         encoding="utf-8-sig",
     )
-    main = {"path": str(LOTS), "format": "csv"}
+    main = {"path": str(lots_small_path), "format": "csv"}
     extra = {"path": str(dim), "format": "csv"}
     sources = {"main": main, "dim": extra}
     rule = make_rule(
         intent="按小区关联维表后统计成交套数并排名",
-        source_path=str(LOTS),
+        source_path=str(lots_small_path),
         sources=sources,
         steps=[
             {"op": "join", "right": "dim", "how": "left",

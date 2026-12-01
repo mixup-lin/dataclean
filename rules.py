@@ -1805,12 +1805,61 @@ def _probe_columns_impl(
             query = sqlite_select_sql(cfg, limit=5)
             with sqlite_readonly_connection(cfg.input_path) as conn:
                 df = pd.read_sql_query(query, conn)
-        return [str(c) for c in df.columns][:limit]
+        from ops.columns import normalize_columns
+
+        if fmt == "csv":
+            from etl_pipeline import _csv_header_columns
+
+            raw_columns = _csv_header_columns(cfg.input_path, cfg.encoding)
+            return normalize_columns(raw_columns)[:limit]
+        return normalize_columns(list(df.columns))[:limit]
     except Exception as exc:  # noqa: BLE001 - 探测失败不应阻断规则生成
         LOGGER.warning("列名探测失败（将跳过列引用校验）：%s", type(exc).__name__)
         if strict:
             raise
         return []
+
+
+def probe_column_map(source: Dict[str, Any], limit: int = 200) -> Dict[str, Any]:
+    """返回规范化列名及原始表头映射；CSV 保留真实重复表头。"""
+    from ops.columns import normalize_columns
+
+    validated = validate_source_path(source)
+    raw: List[str] = []
+    if str(source.get("format", "csv")) == "csv":
+        import csv
+
+        with open(validated, encoding=str(source.get("encoding", "utf-8") or "utf-8-sig"),
+                  newline="") as fh:
+            reader = csv.reader(fh)
+            raw = next(reader, [])[:limit]
+    else:
+        try:
+            import pandas as pd
+
+            if str(source.get("format")) == "excel":
+                frame = pd.read_excel(validated, nrows=0, engine="openpyxl")
+            elif str(source.get("format")) == "json":
+                frame = pd.read_json(validated, nrows=0)
+            else:
+                raw = probe_columns(source, limit=limit, strict=True)
+            if str(source.get("format")) in ("excel", "json"):
+                raw = [str(c) for c in frame.columns][:limit]
+        except Exception:
+            raw = probe_columns(source, limit=limit, strict=True)
+    normalized = probe_columns(source, limit=limit, strict=True)
+    column_map = {old: new for old, new in zip(raw, normalized)}
+    if str(source.get("format", "csv")) == "csv":
+        from ops.columns import normalize_columns
+
+        # 重复原始名无法一对一表示，首个引用保持首列；规范化后的唯一名可直接引用。
+        for name in normalize_columns(raw):
+            column_map.setdefault(name, name)
+    return {
+        "columns_raw": [str(c) for c in raw],
+        "columns": normalized,
+        "column_map": column_map,
+    }
 
 
 def rule_summary(rule: Dict[str, Any]) -> Dict[str, Any]:

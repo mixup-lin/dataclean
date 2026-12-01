@@ -226,8 +226,23 @@ def read_data(config: PipelineConfig) -> pd.DataFrame:
     return df
 
 
+def _csv_header_columns(path: str, encoding: str) -> List[str]:
+    """读取未经 pandas 改写的真实 CSV 表头（保留空名与重名）。"""
+    import csv
+
+    encoding = encoding or "utf-8-sig"
+    if encoding.lower().replace("_", "-") in ("utf-8", "utf8"):
+        encoding = "utf-8-sig"
+    with open(path, encoding=encoding, newline="") as fh:
+        return next(csv.reader(fh), [])
+
+
 def _read_csv(config: PipelineConfig) -> pd.DataFrame:
-    return pd.read_csv(config.input_path, encoding=config.encoding)
+    raw_columns = _csv_header_columns(config.input_path, config.encoding)
+    return pd.read_csv(
+        config.input_path, encoding=config.encoding, header=None,
+        skiprows=1, names=raw_columns or None,
+    )
 
 
 def _read_json(config: PipelineConfig) -> pd.DataFrame:
@@ -379,19 +394,11 @@ def _handle_missing(df: pd.DataFrame, method: str) -> pd.DataFrame:
 
 
 def _normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """列名规范化：折叠空白、去首尾空格，并对重名列追加序号。"""
+    """列名规范化：与探测、执行阶段共用同一实现。"""
+    from ops.columns import normalize_columns
+
     df = df.copy()
-    seen: Dict[str, int] = {}
-    new_cols = []
-    for c in df.columns:
-        name = re.sub(r"\s+", " ", str(c)).strip()
-        if name in seen:
-            seen[name] += 1
-            new_cols.append(f"{name}_{seen[name]}")
-        else:
-            seen[name] = 0
-            new_cols.append(name)
-    df.columns = new_cols
+    df.columns = normalize_columns(list(df.columns))
     return df
 
 
